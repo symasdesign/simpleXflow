@@ -14,6 +14,7 @@
 @inject IWorkspaceService WorkspaceService
 @inject NavigationManager NavigationManager
 @inject IJSRuntime JSRuntime
+@inject ILogger<Projects> Logger
 
 <PageTitle>@form.Name · simpleXflow</PageTitle>
 <NavigationLock ConfirmExternalNavigation="@hasUnsavedChanges" OnBeforeInternalNavigation="BeforeNavigationAsync" />
@@ -589,6 +590,7 @@
         }
         catch (Exception ex)
         {
+            Logger.LogWarning(ex, "Autosave scheduling failed for model {ModelId}.", ProjectId);
             await InvokeAsync(() =>
             {
                 autosaveError = $"Autosave failed: {ex.Message}";
@@ -656,6 +658,7 @@
         }
         catch (Exception ex)
         {
+            Logger.LogWarning(ex, "Autosave failed for model {ModelId}.", ProjectId);
             hasUnsavedChanges = true;
             autosaveError = $"Autosave failed: {ex.Message}";
         }

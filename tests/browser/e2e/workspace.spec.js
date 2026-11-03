@@ -171,6 +171,26 @@ test('diagram edits autosave without a fullscreen workaround', async ({ page }) 
   await expect(page.locator('#js-canvas .djs-label').filter({ hasText: 'Browser edited start' }).first()).toBeVisible();
 });
 
+test('large model edits autosave and survive reload without disconnecting', async ({ page }) => {
+  await setupProject(page);
+  const documentation = 'Large model with escaped XML content & details. '.repeat(30000);
+  const fixture = await fs.readFile(path.resolve('tests/browser/fixtures/imported-model.bpmn'), 'utf8');
+  const xml = fixture.replace('<bpmn2:startEvent',
+    `<bpmn2:documentation>${documentation.replaceAll('&', '&amp;')}</bpmn2:documentation><bpmn2:startEvent`);
+  await page.locator('#hub-import-file').setInputFiles({
+    name: 'large-model.bpmn', mimeType: 'text/xml', buffer: Buffer.from(xml)
+  });
+  await editorReady(page);
+  await editDiagramLabel(page, 'Imported_Start', 'Saved large model');
+  await expect(page.locator('.autosave-indicator')).toHaveText(/Unsaved changes|Autosaving/);
+  await expect(page.locator('.autosave-indicator')).toHaveText(/^Saved /);
+  await expect(page.locator('.conflict-banner')).toHaveCount(0);
+  await page.reload();
+  await expectDiagram(page, 'Imported_Start', 'Saved large model');
+  expect(await page.evaluate(() => window.simpleXflowModelers.architecture
+    .get('canvas').getRootElement().businessObject.documentation[0].text)).toBe(documentation);
+});
+
 for (const sample of [
   { id: 'paper-coffee-break', name: 'Coffee', element: 'StartEvent_VisitorsArrive' },
   { id: 'paper-mm1-queue', name: 'M/M/1', element: 'Task_FIFOQueue' },

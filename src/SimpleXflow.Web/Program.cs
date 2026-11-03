@@ -27,7 +27,13 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 
 // Add services to the container.
 builder.Services.AddRazorComponents()
-    .AddInteractiveServerComponents();
+    .AddInteractiveServerComponents()
+    .AddHubOptions(options =>
+    {
+        // JS interop sends architecture and logic XML together. Allow two maximum-size
+        // imports, JSON escaping (up to twice the XML size), and the invocation envelope.
+        options.MaximumReceiveMessageSize = 4 * ProjectFileImporter.MaxFileBytes + 64 * 1024;
+    });
 
 builder.Services.AddCascadingAuthenticationState();
 builder.Services.AddScoped<IdentityRedirectManager>();
