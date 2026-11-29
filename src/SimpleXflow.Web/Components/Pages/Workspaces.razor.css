@@ -32,14 +32,36 @@
 .workspace-list .workspace-card p { margin: 0; }
 .workspace-list .workspace-card-actions { margin: 0; padding: 0; border: 0; }
 .file-list-toolbar { flex-wrap: wrap; gap: .75rem; }
+.import-action:focus-within { outline: 2px solid #839b67; outline-offset: 2px; }
+.model-table .file-table-head, .model-table .file-table-row { grid-template-columns: minmax(0, 1fr) 10rem 6rem 12.5rem; }
+.model-file-row { position: relative; }
+.model-open { color: inherit; text-decoration: none; }
+.model-open::after { content: ""; position: absolute; inset: 0; }
+.model-open:hover, .model-open:focus-visible { text-decoration: underline; }
+.model-row-actions { position: relative; display: flex; gap: .3rem; justify-content: flex-end; }
+.model-row-actions button { min-height: 2rem; padding: .25rem .45rem; background: transparent; border: 0; border-radius: 4px; color: #405e2b; font: inherit; }
+.model-row-actions button:hover, .model-row-actions button:focus-visible { background: #e7eedf; }
+.model-row-actions .danger-text { color: #963c31; }
+.model-row-actions .danger-text:hover, .model-row-actions .danger-text:focus-visible { background: #faeae7; }
+.actions-heading { text-align: right; }
+.model-action-dialog { width: min(34rem, calc(100% - 2rem)); }
+.model-action-dialog:not([open]) { display: none; }
+.model-action-dialog::backdrop { background: rgba(31, 39, 27, .48); }
+.model-action-dialog p { overflow-wrap: anywhere; margin-bottom: 1rem; }
 
 @media (max-width: 900px) {
+    .model-table .file-table-head, .model-table .file-table-row { grid-template-columns: minmax(0, 1fr) 8rem 12.5rem; }
+    .model-table [role="row"] > :nth-child(3) { display: none; }
+    .model-table .actions-heading { display: block; }
     .hub-main { padding: .5rem 1.25rem 1.25rem; }
     .workspace-list .workspace-card { grid-template-columns: 115px minmax(0, 1fr) 130px; gap: 1rem; }
     .workspace-list .workspace-project-count { grid-column: 2; grid-row: 2; }
     .workspace-list .workspace-card-actions { grid-column: 3; grid-row: 1 / span 2; }
 }
 @media (max-width: 620px) {
+    .model-table .file-table-head, .model-table .file-table-row { grid-template-columns: minmax(0, 1fr) auto; gap: .35rem .75rem; }
+    .model-table .actions-heading { display: none; }
+    .model-row-actions { grid-column: 1 / -1; justify-self: start; }
     .hub-main { padding: .4rem 1rem 1rem; }
     .workspace-list-toolbar > .list-display-options { margin-left: 0; }
     .workspace-list-toolbar > .search-box { width: 100%; }

@@ -39,6 +39,7 @@ public sealed class ModelCollaborationTests : IDisposable
         else
         {
             await Assert.ThrowsAsync<InvalidOperationException>(() => service.UpdateProjectAsync(model, new("Shared", "<changed />", null, detail.Revision)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.RenameProjectAsync(model, "Renamed", detail.Revision));
             await Assert.ThrowsAsync<InvalidOperationException>(() => service.CreateProjectAsync(new("Illegal", "<model />", WorkspaceProjectId: project)));
         }
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.DeleteProjectAsync(model, 0));
@@ -197,6 +198,34 @@ public sealed class ModelCollaborationTests : IDisposable
             new("Shared", "<rename />", null, 0)));
         context.Projects.Add(new SimpleXflow.Domain.Projects.FlowProject(database.TenantA, "Shared", "<invalid />") { WorkspaceProjectId = project });
         await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+    }
+
+    [Fact]
+    public async Task OverviewRename_UsesListedRevisionAndPreservesSavedContentAndFolder()
+    {
+        var (_, project, _) = await ArrangeAsync("Editor");
+        await using var context = database.CreateContext(database.TenantB, guest);
+        var service = Service(context, database.TenantB, guest);
+        var id = await service.CreateProjectAsync(new("Original", "<diagram />", "<logic />", project, "Design"));
+        await service.CreateProjectAsync(new("Taken", "<other />", WorkspaceProjectId: project, FolderPath: "Design"));
+        var listed = (await service.GetProjectsAsync()).Single(row => row.Id == id);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.RenameProjectAsync(id, "Taken", listed.Revision));
+        var revision = await service.RenameProjectAsync(id, "  Renamed  ", listed.Revision);
+        Assert.Equal(listed.Revision + 1, revision);
+        Assert.Equal(revision, await service.RenameProjectAsync(id, "Renamed", revision));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.RenameProjectAsync(id, "Stale", listed.Revision));
+        var refreshed = (await service.GetProjectsAsync()).Single(row => row.Id == id);
+        Assert.Equal(("Renamed", revision), (refreshed.Name, refreshed.Revision));
+        var saved = (await service.GetProjectAsync(id))!;
+        Assert.Equal(("Design", "<diagram />", "<logic />"), (saved.FolderPath, saved.BpmnXml, saved.LogicXml));
+        Assert.Equal(new[] { "Renamed", "Created" }, (await service.GetVersionsAsync(id)).Select(version => version.Label));
+
+        await using var adminContext = database.CreateContext(database.TenantA, owner);
+        var admin = Service(adminContext, database.TenantA, owner);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => admin.DeleteProjectAsync(id, listed.Revision));
+        await admin.DeleteProjectAsync(id, refreshed.Revision);
+        Assert.Null(await service.GetProjectAsync(id));
     }
 
     [Fact]

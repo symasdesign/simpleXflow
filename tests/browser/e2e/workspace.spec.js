@@ -297,6 +297,70 @@ test('imports BPMN and rejects invalid files without changing the current model'
   await expect(page.locator('#js-canvas [data-element-id="Imported_Start"]').first()).toBeVisible();
 });
 
+test('the folder overview renames, exports, deletes and reimports a saved model', async ({ page }, testInfo) => {
+  await setupProject(page);
+  await create(page, 'folder', 'Scenarios');
+  await page.getByRole('row').filter({ hasText: 'Scenarios' }).click();
+  const folder = page.url();
+  const xml = (await fs.readFile('tests/browser/fixtures/imported-model.bpmn', 'utf8')).trim();
+  const logic = xml.replaceAll('Imported_', 'Logic_');
+  const source = { format: 'simpleXflow', version: 1, name: 'Initial scenario', bpmnXml: xml, logicXml: logic };
+  await page.locator('#hub-import-file').setInputFiles({
+    name: 'scenario.sxf', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(source))
+  });
+  await expectDiagram(page, 'Imported_Start', 'Imported start');
+  const original = page.url();
+  await page.goto(folder);
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+
+  const renameButton = page.getByRole('button', { name: 'Rename Initial scenario', exact: true });
+  await renameButton.click();
+  const rename = page.getByRole('dialog', { name: 'Rename model' });
+  const nameInput = rename.getByLabel('Model name');
+  await expect(nameInput).toBeFocused();
+  await expect.poll(() => nameInput.evaluate(input => input.value.slice(input.selectionStart, input.selectionEnd))).toBe(source.name);
+  await nameInput.fill('Cancelled name');
+  await nameInput.press('Escape');
+  await expect(rename).toBeHidden();
+  await renameButton.click();
+  await expect(nameInput).toHaveValue(source.name);
+  const newName = 'Approved scenario';
+  await nameInput.fill(newName);
+  await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+  await expect(rename).toBeHidden();
+  await expect(page).toHaveURL(folder);
+  await expect(page.getByRole('row').filter({ hasText: source.name })).toHaveCount(0);
+
+  await page.evaluate(() => { window.showSaveFilePicker = undefined; });
+  const downloading = page.waitForEvent('download');
+  await page.getByLabel(`Export ${newName}`, { exact: true }).click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toBe(newName + '.sxf');
+  const backupPath = testInfo.outputPath(download.suggestedFilename());
+  await download.saveAs(backupPath);
+  expect(JSON.parse(await fs.readFile(backupPath, 'utf8'))).toMatchObject({ ...source, name: newName });
+  await expect(page).toHaveURL(folder);
+
+  const deleteButton = page.getByRole('button', { name: `Delete ${newName}`, exact: true });
+  const confirm = page.getByRole('alertdialog', { name: 'Delete model' }).or(page.getByRole('dialog', { name: 'Delete model' }));
+  await deleteButton.click();
+  await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(deleteButton).toBeVisible();
+  await deleteButton.click();
+  await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(confirm).toBeHidden();
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'No models here yet' })).toBeVisible();
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+
+  await page.locator('#hub-import-file').setInputFiles(backupPath);
+  await expectDiagram(page, 'Imported_Start', 'Imported start');
+  await expect(modelName(page)).toHaveValue(newName);
+  await expect(page).not.toHaveURL(original);
+  await page.goto(folder);
+  await expect(page.getByRole('row').filter({ hasText: newName })).toBeVisible();
+});
+
 test('version releases, assigned work and model deletion are persisted', async ({ page }) => {
   const project = await setupProject(page);
   const modelUrl = await newModel(page, 'Versioned model');
@@ -393,9 +457,9 @@ test('Imported models opens the selected diagram after repeated hub navigation, 
   await projectBreadcrumb(page, 'Imported models');
 
   // A real row activation exercises client navigation; page.goto alone misses stale editor DOM.
-  const firstRow = page.getByRole('row').filter({ hasText: 'first-model' });
-  await firstRow.focus();
-  await firstRow.press('Enter');
+  const firstLink = page.getByRole('row').getByRole('link', { name: 'first-model', exact: true });
+  await firstLink.focus();
+  await firstLink.press('Enter');
   await expect(page).toHaveURL(firstUrl);
   await expect(modelName(page)).toHaveValue('first-model');
   await expectDiagram(page, 'Imported_Start', 'Imported start');
@@ -564,9 +628,15 @@ test('workspace and file navigation remains keyboard operable on a narrow screen
   await expect(page.getByRole('heading', { name: 'Simulation project', exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBeTruthy();
   const row = page.getByRole('row').filter({ hasText: 'Mobile model' });
-  await row.focus();
-  await expect(row).toBeFocused();
-  await row.press('Enter');
+  for (const action of ['Rename', 'Export', 'Delete']) {
+    const button = row.getByLabel(`${action} Mobile model`, { exact: true });
+    await expect(button).toBeInViewport({ ratio: 1 });
+    await button.click({ trial: true });
+  }
+  const link = row.getByRole('link', { name: 'Mobile model', exact: true });
+  await link.focus();
+  await expect(link).toBeFocused();
+  await link.press('Enter');
   await editorReady(page);
   await expect(modelName(page)).toHaveValue('Mobile model');
   await projectBreadcrumb(page);

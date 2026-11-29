@@ -6,7 +6,8 @@ public sealed record ProjectSummary(
     DateTimeOffset UpdatedUtc,
     Guid? WorkspaceProjectId = null,
     Guid? WorkspaceId = null,
-    string FolderPath = "");
+    string FolderPath = "",
+    long Revision = 0);
 
 public sealed record ProjectDetail(
     Guid Id,

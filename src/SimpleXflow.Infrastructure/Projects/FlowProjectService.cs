@@ -19,7 +19,7 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         var models = await dbContext.Projects.AsNoTracking().Select(model => new ProjectSummary(model.Id, model.Name, model.UpdatedUtc,
             model.WorkspaceProjectId,
             dbContext.WorkspaceProjects.Where(project => project.Id == model.WorkspaceProjectId).Select(project => (Guid?)project.WorkspaceId).FirstOrDefault(),
-            model.FolderPath)).ToListAsync(cancellationToken);
+            model.FolderPath, model.Revision)).ToListAsync(cancellationToken);
         return models.OrderByDescending(model => model.UpdatedUtc).ToList();
     }
 
@@ -77,11 +77,20 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         using var operation = await dbContext.EnterOperationAsync(cancellationToken);
         var model = await EditableModelAsync(id, cancellationToken);
         CheckRevision(model, request.ExpectedRevision);
-        var name = WorkspaceAccess.Name(request.Name);
         var folder = request.FolderPath is null ? model.FolderPath : WorkspaceAccess.FolderPath(request.FolderPath);
-        if (model.WorkspaceProjectId.HasValue && await NameExistsAsync(model.TenantId, model.WorkspaceProjectId, folder, name, model.Id, cancellationToken))
-            throw new InvalidOperationException("A model with this name already exists in the selected folder.");
+        var name = await ValidateNameAsync(model, request.Name, folder, cancellationToken);
         return await UpdateModelAsync(model, name, request.BpmnXml, request.LogicXml, folder, cancellationToken);
+    }
+
+    public async Task<long> RenameProjectAsync(Guid id, string name, long expectedRevision, CancellationToken cancellationToken = default)
+    {
+        using var operation = await dbContext.EnterOperationAsync(cancellationToken);
+        var model = await EditableModelAsync(id, cancellationToken);
+        CheckRevision(model, expectedRevision);
+        var newName = await ValidateNameAsync(model, name, model.FolderPath, cancellationToken);
+        if (model.Name == newName) return model.Revision;
+        model.Rename(newName);
+        return await SaveRevisionAsync(model, "Renamed", cancellationToken);
     }
 
     public async Task<(string Name, long Revision)> ApplyTemplateAsync(Guid id, ProjectSample sample, long expectedRevision, CancellationToken cancellationToken = default)
@@ -100,9 +109,14 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         if (model.Name == name && model.BpmnXml == xml.Trim() && model.LogicXml == logic && model.FolderPath == folder) return model.Revision;
         model.UpdateProject(name, xml, logicXml);
         model.FolderPath = folder;
+        return await SaveRevisionAsync(model, "Autosave", cancellationToken);
+    }
+
+    private async Task<long> SaveRevisionAsync(FlowProject model, string label, CancellationToken cancellationToken)
+    {
         model.Revision++;
         model.LastEditedBy = await ActorNameAsync(cancellationToken);
-        if (model.WorkspaceProjectId.HasValue) await AddSnapshotAsync(model, "Autosave", null, cancellationToken);
+        if (model.WorkspaceProjectId.HasValue) await AddSnapshotAsync(model, label, null, cancellationToken);
         await SaveModelAsync(cancellationToken);
         return model.Revision;
     }
@@ -285,6 +299,14 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         }
         await dbContext.SaveChangesAsync(cancellationToken);
         return container.Id;
+    }
+
+    private async Task<string> ValidateNameAsync(FlowProject model, string requestedName, string folder, CancellationToken cancellationToken)
+    {
+        var name = WorkspaceAccess.Name(requestedName);
+        if (model.WorkspaceProjectId.HasValue && await NameExistsAsync(model.TenantId, model.WorkspaceProjectId, folder, name, model.Id, cancellationToken))
+            throw new InvalidOperationException("A model with this name already exists in the selected folder.");
+        return name;
     }
 
     private async Task<string> AvailableNameAsync(string name, Guid ownerTenantId, Guid? projectId, string folder, CancellationToken cancellationToken, Guid? exceptId = null)

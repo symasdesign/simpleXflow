@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using SimpleXflow.Application.Projects;
 using SimpleXflow.Web.Tests.Support;
 
 namespace SimpleXflow.Web.Tests;
@@ -39,6 +40,31 @@ public sealed class HttpSurfaceTests : WebTest
 
         AssertRedirect(response, "/Account/Login");
         Assert.Equal("?ReturnUrl=" + Uri.EscapeDataString(path), response.Headers.Location!.Query);
+    }
+
+    [Fact]
+    public async Task SavedModelExport_ReturnsArchitectureAndLogicOnlyToMembers()
+    {
+        using var owner = await RegisterAsync();
+        var sample = ProjectSamples.Find("poster-hospital-er")!;
+        using var created = await Browser.GetAsync($"/projects?sample={sample.Id}");
+        var model = await Factory.WithDatabaseAsync(db => db.Projects.IgnoreQueryFilters().SingleAsync());
+        var path = $"/projects/{model.Id}/export";
+        using var allowed = await Browser.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.True(allowed.Headers.CacheControl?.NoStore);
+        var export = await allowed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(sample.Name, export.GetProperty("name").GetString());
+        Assert.Equal(sample.BpmnXml.Trim(), export.GetProperty("bpmnXml").GetString());
+        Assert.Equal(sample.LogicXml!.Trim(), export.GetProperty("logicXml").GetString());
+
+        using var outsider = Factory.CreateBrowser();
+        using var anonymous = await outsider.GetAsync(path);
+        Assert.True(anonymous.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Redirect);
+        using var registration = await RegisterAsync("outsider@example.test", "Another organization", outsider);
+        using var denied = await outsider.GetAsync(path);
+        Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+        Assert.DoesNotContain(sample.Name, await denied.Content.ReadAsStringAsync());
     }
 
     [Fact]

@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using SimpleXflow.Application.Projects;
 using SimpleXflow.Infrastructure;
 using SimpleXflow.Infrastructure.Identity;
 using SimpleXflow.Infrastructure.Persistence;
@@ -108,6 +109,13 @@ app.UseHttpsRedirection();
 
 app.UseStaticFiles();
 app.UseAntiforgery();
+
+app.MapGet("/projects/{id:guid}/export", async (Guid id, IFlowProjectService projects, HttpResponse response, CancellationToken cancellationToken) =>
+{
+    response.Headers.CacheControl = "no-store";
+    var model = await projects.GetProjectAsync(id, cancellationToken);
+    return model is null ? Results.NotFound() : Results.Ok(new { model.Name, model.BpmnXml, model.LogicXml });
+}).RequireAuthorization();
 
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
 app.MapGet("/healthz/db", async (ApplicationDbContext dbContext, CancellationToken cancellationToken) =>

@@ -11,6 +11,8 @@
 @inject IWorkspaceService WorkspaceService
 @inject IFlowProjectService ModelService
 @inject NavigationManager Navigation
+@inject IJSRuntime JS
+@inject ILogger<Workspaces> Logger
 
 <PageTitle>@(workspace?.Name ?? "Workspaces") · simpleXflow</PageTitle>
 <SectionContent SectionName="context-navigation">
@@ -76,7 +78,7 @@
                         else
                         {
                             <button class="secondary-action" @onclick='() => OpenCreate("folder")'>New folder</button>
-                            <label class="secondary-action import-action">Import<InputFile id="hub-import-file" OnChange="ImportAsync" accept=".bpmn,.xml,.zip,.sxf" class="import-file-input" disabled="@busy" /></label>
+                            <label class="secondary-action import-action">Import model…<InputFile id="hub-import-file" OnChange="ImportAsync" accept=".bpmn,.xml,.zip,.sxf" class="import-file-input" disabled="@busy" /></label>
                             <button class="primary-action" @onclick='() => OpenCreate("model")'>New model</button>
                         }
                     }
@@ -101,8 +103,8 @@
                     <label class="search-box"><span aria-hidden="true">⌕</span><input type="search" @bind="search" @bind:event="oninput" placeholder="@(container is null ? "Search projects" : "Search models and folders")" aria-label="Search files" /></label>
                     <div class="list-display-options"><span>@(container is null ? $"{VisibleProjects.Count()} projects" : $"{visibleModels.Count()} models")</span><select class="hub-select" @bind="fileSort" aria-label="Sort files"><option value="name">Name (A–Z)</option>@if (container is null) { <option value="models">Most models</option> } else { <option value="updated">Last updated</option> }</select></div>
                 </div>
-                <div class="file-table" role="table" aria-label="@(container is null ? "Projects" : "Models and folders")">
-                    <div class="file-table-head" role="row"><span role="columnheader">Name</span><span role="columnheader">@(container is null ? "Contents" : "Last updated")</span><span role="columnheader">Type</span></div>
+                <div class="@(container is null ? "file-table" : "file-table model-table")" role="table" aria-label="@(container is null ? "Projects" : "Models and folders")">
+                    <div class="file-table-head" role="row"><span role="columnheader">Name</span><span role="columnheader">@(container is null ? "Contents" : "Last updated")</span><span role="columnheader">Type</span>@if (container is not null) { <span class="actions-heading" role="columnheader">Actions</span> }</div>
                     @if (container is null)
                     {
                         @foreach (var project in VisibleProjects)
@@ -112,15 +114,29 @@
                     }
                     else
                     {
-                        @if (!string.IsNullOrEmpty(Folder)) { <a class="file-table-row" href="@FolderHref(ParentFolder)"><span>↰ Parent folder</span><span></span><span>Folder</span></a> }
+                        @if (!string.IsNullOrEmpty(Folder)) { <a class="file-table-row" role="row" href="@FolderHref(ParentFolder)"><span role="cell">↰ Parent folder</span><span role="cell"></span><span role="cell">Folder</span><span role="cell"></span></a> }
                         @foreach (var path in VisibleFolders)
                         {
-                            <a class="file-table-row" role="row" href="@FolderHref(path)"><span role="cell"><span class="file-icon folder-icon" aria-hidden="true">▰</span>@path.Split('/').Last()</span><span role="cell">—</span><span role="cell">Folder</span></a>
+                            <a class="file-table-row" role="row" href="@FolderHref(path)"><span role="cell"><span class="file-icon folder-icon" aria-hidden="true">▰</span>@path.Split('/').Last()</span><span role="cell">—</span><span role="cell">Folder</span><span role="cell"></span></a>
                         }
                         @foreach (var model in visibleModels)
                         {
-                            @* The legacy editor binds to the document once. A native navigation gives each model a fresh editor, including after returning to this list. *@
-                            <a class="file-table-row" role="row" href="@($"projects/{model.Id}")" target="_top" data-enhance-nav="false"><span role="cell"><span class="file-icon" aria-hidden="true">◇</span>@model.Name</span><span role="cell">@model.UpdatedUtc.ToLocalTime().ToString("g")</span><span role="cell">simpleXflow</span></a>
+                            <div class="file-table-row model-file-row" role="row" @key="model.Id">
+                                <span role="cell"><span class="file-icon" aria-hidden="true">◇</span><a class="model-open" href="@($"projects/{model.Id}")" target="_top" data-enhance-nav="false">@model.Name</a></span>
+                                <span role="cell">@model.UpdatedUtc.ToLocalTime().ToString("g")</span>
+                                <span role="cell">simpleXflow</span>
+                                <div role="cell" class="model-row-actions">
+                                    @if (CanEdit)
+                                    {
+                                        <button type="button" aria-label="@($"Rename {model.Name}")" disabled="@busy" @onclick="() => OpenModelAction(model, false)">Rename</button>
+                                    }
+                                    <button type="button" aria-label="@($"Export {model.Name}")" data-model-name="@model.Name" data-export-url="@($"projects/{model.Id}/export")" onclick="simpleXflowFiles.saveModel(this)">Export</button>
+                                    @if (workspace.Role is "Owner" or "Admin")
+                                    {
+                                        <button type="button" class="danger-text" aria-label="@($"Delete {model.Name}")" disabled="@busy" @onclick="() => OpenModelAction(model, true)">Delete</button>
+                                    }
+                                </div>
+                            </div>
                         }
                     }
                 </div>
@@ -131,6 +147,27 @@
         }
     </section>
 </div>
+@if (actionModel is not null)
+{
+    <dialog class="confirmation-dialog model-action-dialog" @ref="modelDialog" aria-labelledby="model-action-heading">
+        <h2 id="model-action-heading">@(deleting ? "Delete model" : "Rename model")</h2>
+        <form @onsubmit="ApplyModelActionAsync" @onsubmit:preventDefault>
+            @if (deleting)
+            {
+                <p>Permanently delete <strong>@actionModel.Name</strong> and its version history?</p>
+            }
+            else
+            {
+                <label class="field-label">Model name<input class="form-control" @bind="actionName" @bind:event="oninput" required maxlength="240" autofocus /></label>
+            }
+            @if (!string.IsNullOrEmpty(actionError)) { <p class="text-danger" role="alert">@actionError</p> }
+            <div class="confirmation-actions">
+                <button type="button" class="secondary-action" @onclick="CloseModelAction" disabled="@busy" autofocus="@deleting">Cancel</button>
+                <button type="submit" class="@(deleting ? "danger-action" : "primary-action")" disabled="@(busy || (!deleting && string.IsNullOrWhiteSpace(actionName)))">@(deleting ? "Delete" : "Rename")</button>
+            </div>
+        </form>
+    </dialog>
+}
 @if (createKind is not null)
 {
     <div class="confirmation-backdrop"><section class="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="create-heading">
@@ -158,6 +195,11 @@
     private string activeTab = "files", search = "", newName = "";
     private string workspaceFilter = "all", workspaceSort = "name", fileSort = "name";
     private string? message, createKind, createError;
+    private ProjectSummary? actionModel;
+    private string actionName = "";
+    private string? actionError;
+    private bool deleting, openDialogAfterRender;
+    private ElementReference modelDialog;
     private bool CanEdit => workspace?.Role is "Owner" or "Admin" or "Editor";
     private string ProjectHref => $"workspaces/{WorkspaceId}/projects/{ContainerId}";
     private string ParentFolder => (Folder ?? "").Contains('/') ? Folder![..Folder!.LastIndexOf('/')] : "";
@@ -192,11 +234,56 @@
     private bool Matches(string value) => value.Contains(search, StringComparison.OrdinalIgnoreCase);
     private string FolderHref(string path) => $"{ProjectHref}?folder={Uri.EscapeDataString(path)}";
     private void SelectSection(string section) => Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("section", section == "files" ? null : section));
-    protected override async Task OnParametersSetAsync() { activeTab = Section is "members" or "tasks" ? Section : "files"; search = ""; fileSort = ContainerId.HasValue ? "updated" : "name"; await ReloadAsync(); }
-    protected override Task OnAfterRenderAsync(bool firstRender)
+    protected override async Task OnParametersSetAsync() { CloseModelAction(); activeTab = Section is "members" or "tasks" ? Section : "files"; search = ""; fileSort = ContainerId.HasValue ? "updated" : "name"; await ReloadAsync(); }
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender) { interactiveReady = true; StateHasChanged(); }
-        return Task.CompletedTask;
+        if (openDialogAfterRender && actionModel is not null)
+        {
+            openDialogAfterRender = false;
+            await JS.InvokeVoidAsync("simpleXflowFiles.openModelDialog", modelDialog);
+        }
+    }
+
+    private void OpenModelAction(ProjectSummary model, bool delete)
+    {
+        actionModel = model;
+        actionName = model.Name;
+        actionError = null;
+        deleting = delete;
+        openDialogAfterRender = true;
+    }
+
+    private void CloseModelAction() { actionModel = null; openDialogAfterRender = false; }
+    private async Task ApplyModelActionAsync()
+    {
+        if (actionModel is not { } selected || busy) return;
+        busy = true;
+        try
+        {
+            if (deleting) await ModelService.DeleteProjectAsync(selected.Id, selected.Revision);
+            else await ModelService.RenameProjectAsync(selected.Id, actionName, selected.Revision);
+            CloseModelAction();
+            message = null;
+            await ReloadAsync();
+        }
+        catch (InvalidOperationException ex)
+        {
+            await ReloadAsync();
+            if (models.Any(m => m.Id == selected.Id && m.Revision == selected.Revision) && CanEdit)
+                actionError = ex.Message;
+            else
+            {
+                CloseModelAction();
+                message = ex.Message;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not change model {ModelId} from the project overview.", selected.Id);
+            actionError = "The change could not be saved. Please try again.";
+        }
+        finally { busy = false; }
     }
     private async Task ReloadAsync()
     {
