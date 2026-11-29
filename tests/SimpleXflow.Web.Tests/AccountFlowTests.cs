@@ -2,10 +2,13 @@ using System.Net;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using SimpleXflow.Application.Projects;
 using SimpleXflow.Domain.Projects;
 using SimpleXflow.Infrastructure.Identity;
 using SimpleXflow.Web.Tests.Support;
@@ -14,6 +17,24 @@ namespace SimpleXflow.Web.Tests;
 
 public sealed class AccountFlowTests : WebTest
 {
+    [Fact]
+    public async Task CircuitPresence_UsesCurrentSignInWithoutAnHttpRequest()
+    {
+        using var registration = await RegisterAsync();
+        var principal = ReadIdentityTicket(registration).Principal;
+        await using var scope = Factory.Services.CreateAsyncScope();
+        Assert.Null(scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext);
+        var authentication = (IHostEnvironmentAuthenticationStateProvider)scope.ServiceProvider.GetRequiredService<AuthenticationStateProvider>();
+        authentication.SetAuthenticationState(Task.FromResult(new AuthenticationState(principal)));
+        var projects = scope.ServiceProvider.GetRequiredService<IFlowProjectService>();
+        var id = await projects.CreateProjectAsync(new CreateProjectRequest("Circuit model", "<bpmn />"));
+        Assert.Empty(await projects.HeartbeatAsync(id));
+        Assert.True((await projects.GetProjectAsync(id))!.CanEdit);
+
+        authentication.SetAuthenticationState(Task.FromResult(new AuthenticationState(new ClaimsPrincipal())));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => projects.HeartbeatAsync(id));
+    }
+
     [Fact]
     public async Task Registration_CreatesWorkspaceAndUserAndIssuesTenantIdentityCookie()
     {

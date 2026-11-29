@@ -20,6 +20,8 @@ window.simpleXflowEditor = (() => {
   let currentArchitectureXml = "";
   let currentLogicXml = "";
   let openAttemptId = 0;
+  let pendingOpen = Promise.resolve();
+  let pendingLogic = Promise.resolve();
   const modelSyncDepth = { architecture: 0, logic: 0 };
   const decodeUriComponent = globalThis.decodeURIComponent?.bind(globalThis);
 
@@ -69,7 +71,8 @@ window.simpleXflowEditor = (() => {
       },
       openLogicRelay: async (xml) => {
         currentLogicXml = xml ?? "";
-        await emit("openLogic", xml);
+        pendingLogic = emit("openLogic", xml);
+        await pendingLogic;
         delete getState(activeHostId).logicSize;
         dispatchEditorResize();
       },
@@ -452,8 +455,7 @@ window.simpleXflowEditor = (() => {
     return emit("openLogic", currentLogicXml.trim() || defaultArchitectureXml);
   }
 
-  async function replayOpenXml(editorXml, logicXml, logicTargetElementId) {
-    const attemptId = ++openAttemptId;
+  async function replayOpenXml(editorXml, logicXml, logicTargetElementId, attemptId) {
     document.getElementById("js-download-diagram")?.removeAttribute("href");
     if (window.simpleXflowModelers?.architecture) {
       await emit("openXmlFile", editorXml);
@@ -465,6 +467,7 @@ window.simpleXflowEditor = (() => {
       const target = logicTargetElementId && modeler.get("elementRegistry").get(logicTargetElementId);
       if (target) {
         modeler.get("selection").select(target);
+        await pendingLogic;
       }
       const state = getState(activeHostId);
       delete state.architectureSize;
@@ -529,42 +532,58 @@ window.simpleXflowEditor = (() => {
   }
 
   async function initialize(hostId, xml, logicXml, logicTargetElementId, dotNetReference) {
-    await ensureBundle();
     const host = document.getElementById(hostId);
     if (!host) {
       throw new Error("The simpleXflow editor host is missing.");
     }
 
-    const editorXml = normalizeArchitectureXml(attachLogicToElement(xml, logicXml, logicTargetElementId));
-    activeHostId = hostId;
-    suppressChangeNotifications(hostId);
-    window.clearTimeout(getState(hostId).changeTimer);
-    Object.assign(getState(hostId), { xml: editorXml, logicXml, logicTargetElementId, loading: true, dirty: false, changeVersion: getChangeVersion(hostId) + 1 });
-    rememberArchitectureXml(editorXml);
-    await waitForCallback("openXmlFile", 2500);
-    await replayOpenXml(editorXml, logicXml, logicTargetElementId);
-    getState(hostId).loading = false;
+    await openXml(hostId, xml, logicXml, logicTargetElementId);
+    await waitForCurrentOpen();
+    if (!host.isConnected) return;
     if (dotNetReference) watchChanges(hostId, dotNetReference);
     host.classList.add("is-ready");
-    window.markAsClean?.();
   }
 
   async function openXml(hostId, xml, logicXml, logicTargetElementId) {
+    const attemptId = ++openAttemptId;
     const editorXml = normalizeArchitectureXml(attachLogicToElement(xml, logicXml, logicTargetElementId));
     activeHostId = hostId;
     suppressChangeNotifications(hostId);
-    window.clearTimeout(getState(hostId).changeTimer);
-    Object.assign(getState(hostId), { xml: editorXml, logicXml, logicTargetElementId, loading: true, dirty: false, changeVersion: getChangeVersion(hostId) + 1 });
-    rememberArchitectureXml(editorXml);
-    await ensureBundle();
-    await waitForCallback("openXmlFile", 2500);
-    await replayOpenXml(editorXml, logicXml, logicTargetElementId);
-    getState(hostId).loading = false;
-    window.markAsClean?.();
+    const state = getState(hostId);
+    window.clearTimeout(state.changeTimer);
+    Object.assign(state, { pendingXml: null, pendingLogicXml: null, loading: true, dirty: false, changeVersion: getChangeVersion(hostId) + 1 });
+
+    // The modelers share their canvases. Finish an active import before starting the latest one.
+    pendingOpen = pendingOpen.catch(() => {}).then(async () => {
+      if (attemptId !== openAttemptId) return;
+      await ensureBundle();
+      if (!await waitForCallback("openXmlFile", 2500)) {
+        throw new Error("The simpleXflow editor did not finish loading. Please retry.");
+      }
+      await pendingLogic;
+      if (attemptId !== openAttemptId) return;
+      rememberArchitectureXml(editorXml);
+      await replayOpenXml(editorXml, logicXml, logicTargetElementId, attemptId);
+      if (attemptId === openAttemptId) {
+        state.loading = false;
+        window.markAsClean?.();
+      }
+    });
+    return pendingOpen;
+  }
+
+  async function waitForCurrentOpen() {
+    let opening;
+    do {
+      opening = pendingOpen;
+      await opening;
+    } while (opening !== pendingOpen);
   }
 
   async function getXml() {
     await ensureBundle();
+    await waitForCurrentOpen();
+    await pendingLogic;
 
     const modelers = window.simpleXflowModelers;
     if (modelers?.architecture) {
@@ -589,6 +608,8 @@ window.simpleXflowEditor = (() => {
 
   async function getLogic() {
     await ensureBundle();
+    await waitForCurrentOpen();
+    await pendingLogic;
     return currentLogicXml;
   }
 
@@ -681,6 +702,7 @@ window.simpleXflowEditor = (() => {
     }
 
     const state = editorStates.get(hostId);
+    if (activeHostId === hostId) openAttemptId++;
     window.clearTimeout(state.changeTimer);
     state.resizeObserver?.disconnect();
     state.readOnlyObserver?.disconnect();

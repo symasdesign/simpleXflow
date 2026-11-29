@@ -10,6 +10,8 @@ public interface IFlowProjectService
 
     Task<long> UpdateProjectAsync(Guid id, UpdateProjectRequest request, CancellationToken cancellationToken = default);
 
+    Task<(string Name, long Revision)> ApplyTemplateAsync(Guid id, ProjectSample sample, long expectedRevision, CancellationToken cancellationToken = default);
+
     Task UndoProjectAsync(Guid id, CancellationToken cancellationToken = default);
 
     Task DeleteProjectAsync(Guid id, long expectedRevision, CancellationToken cancellationToken = default);

@@ -117,6 +117,28 @@ test('matches special characters in target IDs literally', async ({ page }) => {
   expect(result).toEqual([null, '<logic/>']);
 });
 
+test('a template selected during startup is the first model shown', async ({ page }) => {
+  let loading, release;
+  const requested = new Promise(resolve => { loading = resolve; });
+  const ready = new Promise(resolve => { release = resolve; });
+  await page.route('**/vendor/simbpmn/main_window/index.js', async route => {
+    loading();
+    await ready;
+    await route.fallback();
+  });
+  await page.evaluate(() => {
+    window.startup = simpleXflowEditor.initialize('host', '<definitions id="original"/>');
+  });
+  await requested;
+  await page.evaluate(() => {
+    window.replacement = simpleXflowEditor.openXml('host', '<definitions id="latest"/>');
+  });
+  release();
+  await page.evaluate(() => Promise.all([startup, replacement]));
+  await expect(page.locator('#host')).toHaveClass('is-ready');
+  expect(await page.evaluate(() => [...new Set(openedModels)])).toEqual(['<definitions id="latest"/>']);
+});
+
 test('a project switch cancels stale delayed model opens', async ({ page }) => {
   await initialize(page);
   await page.evaluate(() => {

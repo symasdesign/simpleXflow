@@ -200,6 +200,39 @@ public sealed class ModelCollaborationTests : IDisposable
     }
 
     [Fact]
+    public async Task ApplyTemplate_ResolvesFolderCollisionAndPreservesModelsAndHistoryOnRetryOrRejection()
+    {
+        var (_, project, model) = await ArrangeAsync("Viewer");
+        await using var context = database.CreateContext(database.TenantA, owner);
+        var service = Service(context, database.TenantA, owner);
+        var sample = ProjectSamples.Find("poster-hospital-er")!;
+        var neighbor = await service.CreateProjectAsync(new(sample.Name, "<neighbor />", WorkspaceProjectId: project));
+        var originalNeighbor = await service.GetProjectAsync(neighbor);
+
+        var applied = await service.ApplyTemplateAsync(model, sample, 0);
+        Assert.Equal(($"{sample.Name} (1)", 1L), applied);
+        Assert.Equal(applied, await service.ApplyTemplateAsync(model, sample, applied.Revision));
+
+        var otherSample = ProjectSamples.Find("paper-mm1-queue")!;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApplyTemplateAsync(model, otherSample, 0));
+        await using var viewerContext = database.CreateContext(database.TenantB, guest);
+        var viewer = Service(viewerContext, database.TenantB, guest);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => viewer.ApplyTemplateAsync(model, otherSample, applied.Revision));
+
+        var saved = (await service.GetProjectAsync(model))!;
+        Assert.Equal(applied, (saved.Name, saved.Revision));
+        Assert.Equal(sample.BpmnXml.Trim(), saved.BpmnXml);
+        Assert.Equal(sample.LogicXml!.Trim(), saved.LogicXml);
+        Assert.Equal(originalNeighbor, await service.GetProjectAsync(neighbor));
+        Assert.Single(await service.GetVersionsAsync(neighbor));
+        var history = await context.ProjectVersions.AsNoTracking().Where(version => version.FlowProjectId == model)
+            .OrderBy(version => version.VersionNumber).ToListAsync();
+        Assert.Collection(history,
+            original => Assert.Equal(("Shared", "<original />"), (original.Name, original.BpmnXml)),
+            replacement => Assert.Equal((saved.Name, saved.BpmnXml, saved.LogicXml), (replacement.Name, replacement.BpmnXml, replacement.LogicXml)));
+    }
+
+    [Fact]
     public async Task Viewer_CannotMutateHistory_AndIsNotAdvertisedAsAnEditor()
     {
         var (_, _, model) = await ArrangeAsync("Viewer");

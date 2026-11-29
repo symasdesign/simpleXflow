@@ -81,9 +81,24 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         var folder = request.FolderPath is null ? model.FolderPath : WorkspaceAccess.FolderPath(request.FolderPath);
         if (model.WorkspaceProjectId.HasValue && await NameExistsAsync(model.TenantId, model.WorkspaceProjectId, folder, name, model.Id, cancellationToken))
             throw new InvalidOperationException("A model with this name already exists in the selected folder.");
-        var logic = string.IsNullOrWhiteSpace(request.LogicXml) ? null : request.LogicXml.Trim();
-        if (model.Name == name && model.BpmnXml == request.BpmnXml.Trim() && model.LogicXml == logic && model.FolderPath == folder) return model.Revision;
-        model.UpdateProject(name, request.BpmnXml, request.LogicXml);
+        return await UpdateModelAsync(model, name, request.BpmnXml, request.LogicXml, folder, cancellationToken);
+    }
+
+    public async Task<(string Name, long Revision)> ApplyTemplateAsync(Guid id, ProjectSample sample, long expectedRevision, CancellationToken cancellationToken = default)
+    {
+        using var operation = await dbContext.EnterOperationAsync(cancellationToken);
+        var model = await EditableModelAsync(id, cancellationToken);
+        CheckRevision(model, expectedRevision);
+        var name = await AvailableNameAsync(sample.Name, model.TenantId, model.WorkspaceProjectId, model.FolderPath, cancellationToken, id);
+        var revision = await UpdateModelAsync(model, name, sample.BpmnXml, sample.LogicXml, model.FolderPath, cancellationToken);
+        return (name, revision);
+    }
+
+    private async Task<long> UpdateModelAsync(FlowProject model, string name, string xml, string? logicXml, string folder, CancellationToken cancellationToken)
+    {
+        var logic = string.IsNullOrWhiteSpace(logicXml) ? null : logicXml.Trim();
+        if (model.Name == name && model.BpmnXml == xml.Trim() && model.LogicXml == logic && model.FolderPath == folder) return model.Revision;
+        model.UpdateProject(name, xml, logicXml);
         model.FolderPath = folder;
         model.Revision++;
         model.LastEditedBy = await ActorNameAsync(cancellationToken);
@@ -272,12 +287,12 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         return container.Id;
     }
 
-    private async Task<string> AvailableNameAsync(string name, Guid ownerTenantId, Guid? projectId, string folder, CancellationToken cancellationToken)
+    private async Task<string> AvailableNameAsync(string name, Guid ownerTenantId, Guid? projectId, string folder, CancellationToken cancellationToken, Guid? exceptId = null)
     {
         var baseName = WorkspaceAccess.Name(name);
         var candidate = baseName;
         var suffix = 1;
-        while (await NameExistsAsync(ownerTenantId, projectId, folder, candidate, null, cancellationToken))
+        while (await NameExistsAsync(ownerTenantId, projectId, folder, candidate, exceptId, cancellationToken))
         {
             var ending = $" ({suffix++})";
             candidate = baseName[..Math.Min(baseName.Length, 240 - ending.Length)] + ending;

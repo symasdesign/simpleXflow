@@ -41,6 +41,37 @@ test('the loaded architecture is inside its viewport before toggling fullscreen'
   }).toBe(true);
 });
 
+test('overlapping template imports display and export the latest model', async ({ page }) => {
+  const snapshot = await page.evaluate(async () => {
+    const editor = window.simpleXflowEditor;
+    const modeler = window.simpleXflowModelers.architecture;
+    const xml = await editor.getXml();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const importXML = modeler.importXML.bind(modeler);
+    modeler.importXML = async (source, ...args) => {
+      if (source.includes('Slow_Start')) {
+        started.resolve();
+        await release.promise;
+      }
+      return importXML(source, ...args);
+    };
+
+    const first = editor.openXml('host', xml.replaceAll('StartEvent_1', 'Slow_Start'));
+    await started.promise;
+    const saving = editor.getXml();
+    await new Promise(requestAnimationFrame);
+    const latest = editor.openXml('host', xml.replaceAll('StartEvent_1', 'Latest_Start'));
+    release.resolve();
+    await Promise.all([first, latest]);
+    return { xml: await saving, dirty: editor.isDirty('host') };
+  });
+  await expect(page.locator('#js-canvas [data-element-id="Latest_Start"]').first()).toBeVisible();
+  await expect(page.locator('#js-canvas [data-element-id="Slow_Start"]')).toHaveCount(0);
+  expect(snapshot.xml).toContain('Latest_Start');
+  expect(snapshot.dirty).toBe(false);
+});
+
 test('architecture resources survive logic import and keep their registry IDs', async ({ page }) => {
   await page.evaluate(() => {
     const modeler = simpleXflowModelers.architecture;

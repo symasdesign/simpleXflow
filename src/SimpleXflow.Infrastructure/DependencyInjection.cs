@@ -22,7 +22,8 @@ public static class DependencyInjection
             ?? throw new InvalidOperationException("Connection string 'DefaultConnection' not found.");
 
         services.AddHttpContextAccessor();
-        services.AddScoped<ITenantContext, CurrentTenantContext>();
+        services.AddScoped<CurrentTenantContext>();
+        services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<CurrentTenantContext>());
         if (databaseProvider.Equals("SqlServer", StringComparison.OrdinalIgnoreCase)
             || databaseProvider.Equals("AzureSql", StringComparison.OrdinalIgnoreCase))
         {

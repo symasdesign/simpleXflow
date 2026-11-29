@@ -78,7 +78,7 @@ async function expectDiagram(page, elementId, label) {
   await expect(page.locator('#js-canvas .djs-label').filter({ hasText: label }).first()).toBeVisible();
   await expect.poll(async () => {
     const canvas = await page.locator('#js-canvas').boundingBox();
-    const bounds = await shape.boundingBox();
+    const bounds = await shape.locator('.djs-visual > :first-child').boundingBox();
     return !!(canvas && bounds && bounds.width > 0 && bounds.x >= canvas.x && bounds.y >= canvas.y && bounds.x + bounds.width <= canvas.x + canvas.width && bounds.y + bounds.height <= canvas.y + canvas.height);
   }, { message: 'The selected model is drawn inside its visible canvas' }).toBeTruthy();
 }
@@ -221,6 +221,48 @@ for (const sample of [
   });
 }
 
+test('consecutive template replacements update the visible diagram and save to the selected model', async ({ page }) => {
+  await setupProject(page);
+  const queueName = 'Paper sample - M/M/1 queue';
+  const originalUrl = await newModel(page, queueName);
+  await editDiagramLabel(page, 'StartEvent_1', 'Original model');
+  await projectBreadcrumb(page);
+  const targetUrl = await newModel(page, 'Working copy');
+
+  async function loadTemplate(id, name, shapeId, label, previousShapeId) {
+    await more(page);
+    await page.getByRole('combobox', { name: 'Model template' }).selectOption(id);
+    await page.getByRole('button', { name: 'Load template', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Replace model' }).click();
+    await expect(modelName(page)).toHaveValue(name);
+    await expectDiagram(page, shapeId, label);
+    await expect(page.locator(`#js-canvas [data-element-id="${previousShapeId}"]`)).toHaveCount(0);
+    await expect(page.locator('.status-line')).toContainText('loaded and saved');
+    await expect(modelName(page)).toBeEnabled();
+    await expect(page.locator('.conflict-banner')).toHaveCount(0);
+    await expect(page).toHaveURL(targetUrl);
+  }
+
+  const copyName = `${queueName} (1)`;
+  await loadTemplate('paper-mm1-queue', copyName, 'Task_FIFOQueue', 'FIFO queue', 'StartEvent_1');
+  await loadTemplate('paper-mm1-queue', copyName, 'Task_FIFOQueue', 'FIFO queue', 'StartEvent_1');
+  await loadTemplate('paper-coffee-break', 'Paper sample - Coffee break', 'StartEvent_VisitorsArrive', 'Visitors arrive', 'Task_FIFOQueue');
+  await loadTemplate('paper-mm1-queue', copyName, 'Task_FIFOQueue', 'FIFO queue', 'StartEvent_VisitorsArrive');
+
+  await editDiagramLabel(page, 'Task_FIFOQueue', 'Edited queue');
+  await expect(page.locator('.autosave-indicator')).toHaveText(/Unsaved changes|Autosaving/);
+  await expect(page.locator('.autosave-indicator')).toHaveText(/^Saved /);
+  await page.reload();
+  await expectDiagram(page, 'Task_FIFOQueue', 'Edited queue');
+  await expect(modelName(page)).toHaveValue(copyName);
+
+  await page.getByRole('button', { name: 'Toggle model list' }).click();
+  await page.getByRole('navigation', { name: 'simpleXflow models' }).getByText(queueName, { exact: true }).click();
+  await expect(page).toHaveURL(originalUrl);
+  await expectDiagram(page, 'StartEvent_1', 'Original model');
+  await expect(page.locator('#js-canvas [data-element-id="Task_FIFOQueue"]')).toHaveCount(0);
+});
+
 test('local backup preserves the model and can be imported into its folder', async ({ page }) => {
   const project = await setupProject(page);
   await newModel(page, 'Backup model');
@@ -318,11 +360,17 @@ test('member invitation link remains visible after creation and is revocable', a
   await expect(members.getByLabel('Invitation link')).toHaveCount(0);
 });
 
-test('legacy help sample links create a model inside the organization hierarchy', async ({ page }) => {
-  await register(page);
+test('legacy help sample links survive login and create a model inside the organization hierarchy', async ({ page }) => {
+  const email = await register(page);
+  await page.locator('.account-menu summary').click();
+  await page.getByRole('button', { name: 'Logout', exact: true }).click();
+  await expect(page).toHaveURL(/\/$/);
   await page.goto('/projects?sample=paper-coffee-break');
+  await page.getByLabel('Email', { exact: true }).fill(email);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
   await expect(page).toHaveURL(/\/projects\/[a-f0-9-]{36}$/);
-  await editorReady(page);
+  await expectDiagram(page, 'StartEvent_VisitorsArrive', 'Visitors arrive');
   await expect(modelName(page)).toHaveValue('Paper sample - Coffee break');
   await expect(page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'My workspace' })).toBeVisible();
 });

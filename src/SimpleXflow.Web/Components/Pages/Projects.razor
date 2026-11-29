@@ -149,7 +149,7 @@
         ? $"/workspaces/{workspaceId}/projects/{projectId}" : "/workspaces";
     private bool isSaving;
     private bool isImporting;
-    private bool hasPendingAutosave;
+    private readonly SemaphoreSlim autosaveGate = new(1, 1);
     private string? statusMessage;
     private string? editorReadWarning;
     private string? autosaveError;
@@ -308,42 +308,49 @@
         {
             do
             {
-                await InvokeAsync(async () =>
-                {
-                    if (!isSaving && !isImporting && ProjectId is { } id)
-                    {
-                        try
-                        {
-                            presence = await ProjectService.HeartbeatAsync(id);
-                            var current = await ProjectService.GetProjectAsync(id);
-                            if (model is not null && current is not null)
-                                model = model with { CanEdit = current.CanEdit, CanManage = current.CanManage };
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            if (model is not null) model = model with { CanEdit = false, CanManage = false };
-                            statusMessage = "Workspace access has changed. You can save a local copy of your open model.";
-                        }
-                        StateHasChanged();
-                    }
-                });
+                await InvokeAsync(RefreshPresenceAsync);
             } while (await timer.WaitForNextTickAsync(lifetime.Token));
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { /* Presence is advisory; model saves enforce permissions independently. */ }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+    }
+
+    private async Task RefreshPresenceAsync()
+    {
+        if (disposed || isSaving || isImporting || isSwitchingModel || ProjectId is not { } id || model?.Id != id) return;
+        const string accessChanged = "Workspace access has changed. You can save a local copy of your open model.";
+        try
+        {
+            var current = await ProjectService.GetProjectAsync(id, lifetime.Token);
+            if (disposed || ProjectId != id || model?.Id != id) return;
+            if (model.CanEdit && current?.CanEdit != true) statusMessage = accessChanged;
+            else if (current?.CanEdit == true && statusMessage == accessChanged) statusMessage = null;
+            model = model with { CanEdit = current?.CanEdit == true, CanManage = current?.CanManage == true };
+
+            var active = current is null ? [] : await ProjectService.HeartbeatAsync(id, lifetime.Token);
+            if (disposed || ProjectId != id || model?.Id != id) return;
+            presence = active;
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Could not refresh workspace access and presence for model {ModelId}.", id);
+        }
+        if (!disposed) StateHasChanged();
     }
 
     private async Task BeforeNavigationAsync(LocationChangingContext context)
     {
         if (allowNavigation) { allowNavigation = false; return; }
+        if (isSwitchingModel) { context.PreventNavigation(); return; }
         if (CanEdit) await AutosaveNowAsync(readEditor: true);
         if (hasUnsavedChanges || isSaving || !string.IsNullOrEmpty(autosaveError)) context.PreventNavigation();
     }
 
     private async Task SelectModelAsync(Guid id)
     {
+        if (isSwitchingModel || isImporting) return;
         if (CanEdit) await AutosaveNowAsync(readEditor: true);
-        if (!hasUnsavedChanges) NavigateWithFreshEditor(GetProjectHref(id));
+        if (!hasUnsavedChanges && !isSaving) NavigateWithFreshEditor(GetProjectHref(id));
     }
 
     private async Task ToggleCollaborationAsync()
@@ -487,19 +494,31 @@
         var sample = pendingSample;
         pendingSample = null;
 
-        if (sample is null)
-        {
-            return;
-        }
+        if (sample is null || model is null || !CanEdit || isSwitchingModel || isImporting) return;
 
-        if (CanEdit)
+        isSwitchingModel = true;
+        autosaveDelayCts?.Cancel();
+        try
         {
             await AutosaveNowAsync(readEditor: true);
-            if (hasUnsavedChanges || !string.IsNullOrEmpty(autosaveError)) return;
+            if (hasUnsavedChanges || !string.IsNullOrEmpty(autosaveError) || !CanEdit) return;
+
+            var saved = await ProjectService.ApplyTemplateAsync(model.Id, sample, model.Revision);
+            model = model with { Name = saved.Name, Revision = saved.Revision, BpmnXml = sample.BpmnXml, LogicXml = sample.LogicXml };
+            LoadSampleDraft(sample, saved.Name);
+            lastAutosavedUtc = DateTimeOffset.UtcNow;
+            statusMessage = GetSampleSavedMessage(sample);
+            projects = await ProjectService.GetProjectsAsync();
         }
-        hasUnsavedChanges = true;
-        LoadSampleDraft(sample, ProjectId.HasValue);
-        await AutosaveNowAsync(GetSampleSavedMessage(sample), readEditor: false);
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Could not load template {SampleId} for model {ModelId}.", sample.Id, ProjectId);
+            statusMessage = ex.Message;
+        }
+        finally
+        {
+            isSwitchingModel = false;
+        }
     }
 
     private void CancelSampleLoad()
@@ -512,15 +531,15 @@
         isFullScreen = !isFullScreen;
     }
 
-    private void LoadSampleDraft(ProjectSample sample, bool keepCurrentProject = false)
+    private void LoadSampleDraft(ProjectSample sample, string? savedName = null)
     {
         pendingSample = null;
-        form.Name = sample.Name;
+        form.Name = savedName ?? sample.Name;
         form.BpmnXml = sample.BpmnXml;
         form.LogicXml = sample.LogicXml ?? "";
         form.LogicTargetElementId = sample.LogicTargetElementId;
         selectedSampleId = sample.Id;
-        loadedProjectId = keepCurrentProject ? ProjectId : null;
+        loadedProjectId = ProjectId;
         loadedSampleId = sample.Id;
         autosaveError = null;
         editorRevision++;
@@ -601,17 +620,20 @@
 
     private async Task AutosaveNowAsync(string? successMessage = null, bool readEditor = true)
     {
-        if (isImporting || disposed || (ProjectId.HasValue && !CanEdit))
+        await autosaveGate.WaitAsync();
+        try
         {
-            return;
+            if (!isSaving && !isImporting && !disposed && (!ProjectId.HasValue || CanEdit))
+                await SaveCurrentModelAsync(successMessage, readEditor);
         }
-
-        if (isSaving)
+        finally
         {
-            hasPendingAutosave = true;
-            return;
+            autosaveGate.Release();
         }
+    }
 
+    private async Task SaveCurrentModelAsync(string? successMessage, bool readEditor)
+    {
         isSaving = true;
         autosaveError = null;
         editorReadWarning = null;
@@ -641,7 +663,6 @@
                 if (model is not null) model = model with { Revision = revision, Name = savedName, BpmnXml = savedXml, LogicXml = savedLogic, FolderPath = savedFolder };
                 var editorSaved = !readEditor || await JSRuntime.InvokeAsync<bool>("simpleXflowEditor.clearDirty", "simplexflow-editor", changeVersion);
                 hasUnsavedChanges = !editorSaved || form.Name != savedName || form.FolderPath != savedFolder;
-                if (hasUnsavedChanges) hasPendingAutosave = true;
                 projects = await ProjectService.GetProjectsAsync();
                 lastAutosavedUtc = DateTimeOffset.UtcNow;
                 statusMessage = editorReadWarning ?? successMessage;
@@ -665,15 +686,11 @@
         finally
         {
             isSaving = false;
+            await InvokeAsync(StateHasChanged);
         }
 
-        await InvokeAsync(StateHasChanged);
-
-        if (hasPendingAutosave)
-        {
-            hasPendingAutosave = false;
+        if (hasUnsavedChanges && autosaveError is null)
             await ScheduleAutosaveAsync();
-        }
     }
 
     private async Task<string> ReadEditorXmlAsync()
