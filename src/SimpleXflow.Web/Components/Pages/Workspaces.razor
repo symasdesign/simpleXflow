@@ -135,6 +135,7 @@
                                             <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Duplicate {model.Name}")" @onclick="() => DuplicateModelAsync(model)">Duplicate</button>
                                             <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Move {model.Name}")" @onclick="() => OpenModelAction(model, ModelAction.Move)">Move to workspace…</button>
                                         }
+                                        <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Copy link to {model.Name}")" onclick="simpleXflowFiles.copyModelLink(this)">Copy link</button>
                                         <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Export {model.Name}")" data-model-name="@model.Name" data-export-url="@($"projects/{model.Id}/export")" onclick="simpleXflowFiles.saveModel(this)">Export</button>
                                         @if (CanManage)
                                         {

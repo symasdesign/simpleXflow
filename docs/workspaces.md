@@ -59,7 +59,7 @@ Work packages have a title, description, optional model, assigned workspace memb
 
 ## Local files and folders
 
-The three-dot menu beside a model contains Rename, Duplicate, Move to workspace, Export and Delete, according to your role. A duplicate starts with its own history and a copy of the diagram, logic and attachments. Moving a model keeps its link, attachments and history. When the workspace changes, access follows the destination workspace and linked work packages stay in the source workspace with their model link cleared.
+The three-dot menu beside a model contains Rename, Duplicate, Move to workspace, Copy link, Export and Delete, according to your role. Copy link copies the model's address. Recipients need access to its workspace to open it. A duplicate starts with its own history and a copy of the diagram, logic and attachments. Moving a model keeps its link, attachments and history. When the workspace changes, access follows the destination workspace and linked work packages stay in the source workspace with their model link cleared.
 
 Exporting a `.sxf` file preserves the model name, architecture XML and logic XML together. Browsers that support the save-file picker allow choosing the local path and filename. Other browsers use their download flow and configured download location. A web application cannot silently write an arbitrary local filesystem path.
 

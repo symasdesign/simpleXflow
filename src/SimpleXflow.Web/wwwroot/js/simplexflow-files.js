@@ -24,6 +24,16 @@ window.simpleXflowFiles = {
         dialog.showModal();
         dialog.querySelector('input')?.select();
     },
+    async copyModelLink(button) {
+        const url = button.closest('.model-file-row').querySelector('.model-open').href;
+        try {
+            await navigator.clipboard.writeText(url);
+        } catch {
+            window.prompt('Copy the model link', url);
+            return;
+        }
+        announce('Model link copied.');
+    },
     async saveModel(button) {
         const name = button.dataset.modelName || 'Model';
         const suggestedName = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') + '.sxf';

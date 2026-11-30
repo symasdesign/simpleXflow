@@ -144,19 +144,49 @@ test('workspace, project, nested folders and models remain visible after reload 
   await page.screenshot({ path: 'artifacts/browser/workspace-preview.png' });
 });
 
-test('another organization cannot open private workspace or model', async ({ page, browser, baseURL }) => {
+test('Copy link copies the selected model URL and preserves private workspace access', async ({ page, context, browser, baseURL }) => {
   const project = await setupProject(page);
-  const privateModel = await newModel(page, 'Private model');
-  const context = await browser.newContext({ baseURL });
+  await newModel(page, 'Other model');
+  await projectBreadcrumb(page);
+  const name = 'Review "A&B" / Freigabe? #1 <Entwurf>';
+  const privateModel = await newModel(page, name);
+  await projectBreadcrumb(page);
+  const modelLink = page.getByRole('link', { name, exact: true });
+  const expected = await modelLink.evaluate(link => link.href);
+  expect(expected).toBe(privateModel);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(baseURL).origin });
+  await chooseModelAction(page, name, 'Copy link to');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  await expect(page.getByLabel(`Copy link to ${name}`, { exact: true })).toBeHidden();
+  await expect(page).toHaveURL(project);
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new DOMException('Permission denied', 'NotAllowedError'); };
+  });
+  const prompt = page.waitForEvent('dialog').then(async dialog => {
+    const details = [dialog.type(), dialog.message(), dialog.defaultValue()];
+    await dialog.dismiss();
+    return details;
+  });
+  await chooseModelAction(page, name, 'Copy link to');
+  expect(await prompt).toEqual(['prompt', 'Copy the model link', expected]);
+  await page.goto(copied);
+  await editorReady(page);
+  await expect(modelName(page)).toHaveValue(name);
+
+  const otherContext = await browser.newContext({ baseURL });
   try {
-    const other = await context.newPage();
+    const other = await otherContext.newPage();
+    await other.goto(copied);
+    await expect(other).toHaveURL(/\/Account\/Login\?ReturnUrl=/);
     await register(other);
     await other.goto(project);
     await expect(other.getByRole('heading', { name: 'Workspace unavailable' })).toBeVisible();
-    await expect(other.getByText('Private model')).toHaveCount(0);
-    await other.goto(privateModel);
+    await expect(other.getByText(name)).toHaveCount(0);
+    await other.goto(copied);
     await expect(other).toHaveURL(/\/workspaces$/);
-  } finally { await context.close(); }
+  } finally { await otherContext.close(); }
 });
 
 test('diagram edits autosave without a fullscreen workaround', async ({ page }) => {
@@ -697,7 +727,7 @@ test('workspace and file navigation remains keyboard operable on a narrow screen
   const rename = page.getByLabel('Rename Mobile model', { exact: true });
   await expect(rename).toBeHidden();
   await trigger.click();
-  for (const action of ['Rename', 'Export', 'Duplicate', 'Move', 'Delete']) {
+  for (const action of ['Rename', 'Export', 'Copy link to', 'Duplicate', 'Move', 'Delete']) {
     const button = page.getByLabel(`${action} Mobile model`, { exact: true });
     await expect(button).toBeInViewport({ ratio: 1 });
     await button.click({ trial: true });
