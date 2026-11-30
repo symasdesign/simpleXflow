@@ -187,30 +187,31 @@ public sealed class WorkspaceService(ApplicationDbContext db, ITenantContext ten
         await db.SaveChangesAsync(cancellationToken);
     }
 
-    public async Task<Guid> CreateWorkPackageAsync(Guid workspaceId, WorkPackageRequest request, CancellationToken cancellationToken = default)
-    {
-        using var operation = await db.EnterOperationAsync(cancellationToken);
-        WorkspaceAccess.RequireManage(await access.RoleAsync(workspaceId, cancellationToken));
-        var package = new WorkPackage { WorkspaceId = workspaceId };
-        await ApplyWorkPackageAsync(package, request, cancellationToken);
-        db.WorkPackages.Add(package);
-        await db.SaveChangesAsync(cancellationToken);
-        return package.Id;
-    }
+    public Task<Guid> CreateWorkPackageAsync(Guid workspaceId, WorkPackageRequest request, CancellationToken cancellationToken = default) =>
+        db.InWorkspaceTransactionAsync(async () =>
+        {
+            WorkspaceAccess.RequireManage(await access.RoleAsync(workspaceId, cancellationToken));
+            var package = new WorkPackage { WorkspaceId = workspaceId };
+            await ApplyWorkPackageAsync(package, request, cancellationToken);
+            db.WorkPackages.Add(package);
+            await db.SaveChangesAsync(cancellationToken);
+            return package.Id;
+        }, cancellationToken);
 
-    public async Task UpdateWorkPackageAsync(Guid workspaceId, Guid workPackageId, WorkPackageRequest request, CancellationToken cancellationToken = default)
-    {
-        using var operation = await db.EnterOperationAsync(cancellationToken);
-        var role = await access.RoleAsync(workspaceId, cancellationToken);
-        var package = await db.WorkPackages.SingleOrDefaultAsync(item => item.Id == workPackageId && item.WorkspaceId == workspaceId, cancellationToken)
-            ?? throw new InvalidOperationException("This work package is unavailable.");
-        if (!WorkspaceAccess.CanManage(role)
-            && (package.AssigneeUserId != tenant.UserId || package.Title != request.Title || package.AssigneeUserId != request.AssigneeUserId
-                || package.DueUtc != request.DueUtc || package.ModelId != request.ModelId || package.Description != request.Description))
-            throw new InvalidOperationException("Only administrators can delegate or change a work package. Assignees can update its status.");
-        await ApplyWorkPackageAsync(package, request, cancellationToken);
-        await db.SaveChangesAsync(cancellationToken);
-    }
+    public Task UpdateWorkPackageAsync(Guid workspaceId, Guid workPackageId, WorkPackageRequest request, CancellationToken cancellationToken = default) =>
+        db.InWorkspaceTransactionAsync(async () =>
+        {
+            var role = await access.RoleAsync(workspaceId, cancellationToken);
+            var package = await db.WorkPackages.SingleOrDefaultAsync(item => item.Id == workPackageId && item.WorkspaceId == workspaceId, cancellationToken)
+                ?? throw new InvalidOperationException("This work package is unavailable.");
+            if (!WorkspaceAccess.CanManage(role)
+                && (package.AssigneeUserId != tenant.UserId || package.Title != request.Title || package.AssigneeUserId != request.AssigneeUserId
+                    || package.DueUtc != request.DueUtc || package.ModelId != request.ModelId || package.Description != request.Description))
+                throw new InvalidOperationException("Only administrators can delegate or change a work package. Assignees can update its status.");
+            await ApplyWorkPackageAsync(package, request, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+            return package.Id;
+        }, cancellationToken);
 
     private async Task ApplyWorkPackageAsync(WorkPackage package, WorkPackageRequest request, CancellationToken cancellationToken)
     {

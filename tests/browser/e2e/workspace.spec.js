@@ -62,6 +62,10 @@ async function more(page) {
   const menu = page.locator('details.model-actions');
   if (!await menu.getAttribute('open').then(value => value !== null)) await menu.locator('summary').click();
 }
+async function chooseModelAction(page, model, action) {
+  await page.getByRole('button', { name: `Actions for ${model}`, exact: true }).click();
+  await page.getByLabel(`${action} ${model}`, { exact: true }).click();
+}
 async function saveRename(page, name) {
   await modelName(page).fill(name);
   await expect(page.locator('.autosave-indicator')).toContainText('Saved');
@@ -313,8 +317,7 @@ test('the folder overview renames, exports, deletes and reimports a saved model'
   await page.goto(folder);
   await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
 
-  const renameButton = page.getByRole('button', { name: 'Rename Initial scenario', exact: true });
-  await renameButton.click();
+  await chooseModelAction(page, source.name, 'Rename');
   const rename = page.getByRole('dialog', { name: 'Rename model' });
   const nameInput = rename.getByLabel('Model name');
   await expect(nameInput).toBeFocused();
@@ -322,7 +325,7 @@ test('the folder overview renames, exports, deletes and reimports a saved model'
   await nameInput.fill('Cancelled name');
   await nameInput.press('Escape');
   await expect(rename).toBeHidden();
-  await renameButton.click();
+  await chooseModelAction(page, source.name, 'Rename');
   await expect(nameInput).toHaveValue(source.name);
   const newName = 'Approved scenario';
   await nameInput.fill(newName);
@@ -333,20 +336,20 @@ test('the folder overview renames, exports, deletes and reimports a saved model'
 
   await page.evaluate(() => { window.showSaveFilePicker = undefined; });
   const downloading = page.waitForEvent('download');
-  await page.getByLabel(`Export ${newName}`, { exact: true }).click();
+  await chooseModelAction(page, newName, 'Export');
   const download = await downloading;
+  await expect(page.getByLabel(`Export ${newName}`, { exact: true })).toBeHidden();
   expect(download.suggestedFilename()).toBe(newName + '.sxf');
   const backupPath = testInfo.outputPath(download.suggestedFilename());
   await download.saveAs(backupPath);
   expect(JSON.parse(await fs.readFile(backupPath, 'utf8'))).toMatchObject({ ...source, name: newName });
   await expect(page).toHaveURL(folder);
 
-  const deleteButton = page.getByRole('button', { name: `Delete ${newName}`, exact: true });
   const confirm = page.getByRole('alertdialog', { name: 'Delete model' }).or(page.getByRole('dialog', { name: 'Delete model' }));
-  await deleteButton.click();
+  await chooseModelAction(page, newName, 'Delete');
   await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await expect(deleteButton).toBeVisible();
-  await deleteButton.click();
+  await expect(confirm).toBeHidden();
+  await chooseModelAction(page, newName, 'Delete');
   await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(confirm).toBeHidden();
   await page.reload();
@@ -359,6 +362,62 @@ test('the folder overview renames, exports, deletes and reimports a saved model'
   await expect(page).not.toHaveURL(original);
   await page.goto(folder);
   await expect(page.getByRole('row').filter({ hasText: newName })).toBeVisible();
+});
+
+test('a model can move to another workspace while its independent duplicate stays in the source folder', async ({ page }) => {
+  const sourceProject = await setupProject(page);
+  await page.goto('/workspaces');
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+  await create(page, 'workspace', 'Destination workspace');
+  await create(page, 'project', 'Destination project');
+  const destination = page.url();
+  await page.goto(sourceProject);
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+  await create(page, 'folder', 'Drafts');
+  await page.getByRole('row').filter({ hasText: 'Drafts' }).click();
+  const sourceFolder = page.url();
+  const name = 'Imported workflow';
+  const xml = await fs.readFile('tests/browser/fixtures/imported-model.bpmn');
+  await page.locator('#hub-import-file').setInputFiles({ name: name + '.bpmn', mimeType: 'text/xml', buffer: xml });
+  await expectDiagram(page, 'Imported_Start', 'Imported start');
+  const original = page.url();
+  await page.goto(sourceFolder);
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+
+  await chooseModelAction(page, name, 'Duplicate');
+  const rows = page.getByRole('table', { name: 'Models and folders' }).getByRole('row');
+  const originalLink = page.getByRole('link', { name, exact: true });
+  const copyLink = rows.filter({ hasNot: originalLink }).getByRole('link');
+  await expect(copyLink).toBeVisible();
+  const copyName = await copyLink.innerText();
+  await copyLink.click();
+  await expectDiagram(page, 'Imported_Start', 'Imported start');
+  await expect(page).not.toHaveURL(original);
+  await editDiagramLabel(page, 'Imported_Start', 'Changed in the copy');
+  await projectBreadcrumb(page);
+  await page.goto(sourceFolder);
+  await expect(page.locator('.hub-shell')).toHaveAttribute('data-interactive', 'true');
+
+  await chooseModelAction(page, name, 'Move');
+  const move = page.getByRole('dialog', { name: 'Move model' });
+  await move.getByRole('combobox', { name: 'Workspace', exact: true }).selectOption({ label: 'Destination workspace' });
+  await move.getByRole('combobox', { name: 'Project', exact: true }).selectOption({ label: 'Destination project' });
+  await move.getByRole('button', { name: 'Move', exact: true }).click();
+  await expect(move).toBeHidden();
+  await expect(page).toHaveURL(sourceFolder);
+  await expect(originalLink).toHaveCount(0);
+  await page.reload();
+  await expect(originalLink).toHaveCount(0);
+  await page.getByRole('link', { name: copyName, exact: true }).click();
+  await expectDiagram(page, 'Imported_Start', 'Changed in the copy');
+
+  await page.goto(destination);
+  await originalLink.click();
+  await expect(page).toHaveURL(original);
+  await expectDiagram(page, 'Imported_Start', 'Imported start');
+  const crumbs = page.getByRole('navigation', { name: 'Breadcrumb' });
+  await expect(crumbs.getByRole('link', { name: 'Destination workspace' })).toBeVisible();
+  await expect(crumbs.getByRole('link', { name: 'Destination project' })).toBeVisible();
 });
 
 test('version releases, assigned work and model deletion are persisted', async ({ page }) => {
@@ -621,18 +680,34 @@ test('invalid hub imports keep the folder unchanged and model names remain liter
 });
 
 test('workspace and file navigation remains keyboard operable on a narrow screen', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 390, height: 620 });
   await setupProject(page);
   await newModel(page, 'Mobile model');
   await projectBreadcrumb(page);
+  await newModel(page, 'Another model');
+  await projectBreadcrumb(page);
+  await newModel(page, 'First draft');
+  await projectBreadcrumb(page);
+  await page.getByRole('combobox', { name: 'Sort files' }).selectOption('name');
   await expect(page.getByRole('heading', { name: 'Simulation project', exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBeTruthy();
   const row = page.getByRole('row').filter({ hasText: 'Mobile model' });
-  for (const action of ['Rename', 'Export', 'Delete']) {
-    const button = row.getByLabel(`${action} Mobile model`, { exact: true });
+  await expect(page.getByRole('row').last()).toContainText('Mobile model');
+  const trigger = row.getByRole('button', { name: 'Actions for Mobile model' });
+  const rename = page.getByLabel('Rename Mobile model', { exact: true });
+  await expect(rename).toBeHidden();
+  await trigger.click();
+  for (const action of ['Rename', 'Export', 'Duplicate', 'Move', 'Delete']) {
+    const button = page.getByLabel(`${action} Mobile model`, { exact: true });
     await expect(button).toBeInViewport({ ratio: 1 });
     await button.click({ trial: true });
   }
+  await page.keyboard.press('Escape');
+  await expect(rename).toBeHidden();
+  await trigger.click();
+  await expect(rename).toBeVisible();
+  await page.getByRole('heading', { name: 'Simulation project', exact: true }).click();
+  await expect(rename).toBeHidden();
   const link = row.getByRole('link', { name: 'Mobile model', exact: true });
   await link.focus();
   await expect(link).toBeFocused();

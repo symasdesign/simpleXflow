@@ -46,6 +46,33 @@ public class ApplicationDbContext(
     {
         public void Dispose() => gate.Release();
     }
+
+    // Keep workspace checks and linked writes together, including when the provider retries.
+    internal async Task<T> InWorkspaceTransactionAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
+    {
+        using var operation = await EnterOperationAsync(cancellationToken);
+        return await Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            await using var transaction = await Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, token);
+            var committing = false;
+            try
+            {
+                var result = await action();
+                committing = true;
+                await transaction.CommitAsync(token);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                ChangeTracker.Clear();
+                authorizedModelWrites.Clear();
+                // A lost commit response can mean success. Replaying a create could insert a second copy.
+                if (committing && !token.IsCancellationRequested)
+                    throw new InvalidOperationException("The database could not confirm the result. Refresh before trying again.", ex);
+                throw;
+            }
+        }, cancellationToken);
+    }
     // Only called by services after checking current workspace membership and role.
     internal void AuthorizeModelWrite(Guid modelId) => authorizedModelWrites.Add(modelId);
 

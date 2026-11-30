@@ -23,6 +23,17 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         return models.OrderByDescending(model => model.UpdatedUtc).ToList();
     }
 
+    public Task<Guid> DuplicateProjectAsync(Guid id, long expectedRevision, CancellationToken cancellationToken = default) =>
+        dbContext.InWorkspaceTransactionAsync(async () =>
+        {
+            var source = await EditableModelAsync(id, cancellationToken, includeAttachments: true);
+            CheckRevision(source, expectedRevision);
+            const string suffix = " (copy)";
+            var name = source.Name[..Math.Min(source.Name.Length, 240 - suffix.Length)] + suffix;
+            var request = new CreateProjectRequest(name, source.BpmnXml, source.LogicXml, source.WorkspaceProjectId, source.FolderPath);
+            return await AddProjectAsync(request, source.TenantId, source.Attachments, cancellationToken);
+        }, cancellationToken);
+
     public async Task<ProjectDetail?> GetProjectAsync(Guid id, CancellationToken cancellationToken = default)
     {
         using var operation = await dbContext.EnterOperationAsync(cancellationToken);
@@ -56,17 +67,25 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
             WorkspaceAccess.RequireEdit(await access.RoleAsync(container.WorkspaceId, cancellationToken));
             ownerTenantId = await dbContext.Workspaces.Where(workspace => workspace.Id == container.WorkspaceId).Select(workspace => workspace.OrganizationId).SingleAsync(cancellationToken);
         }
+        return await AddProjectAsync(request with { WorkspaceProjectId = targetProjectId }, ownerTenantId, [], cancellationToken);
+    }
+
+    private async Task<Guid> AddProjectAsync(CreateProjectRequest request, Guid ownerTenantId,
+        IReadOnlyCollection<ProjectAttachment> attachments, CancellationToken cancellationToken)
+    {
         var folderPath = WorkspaceAccess.FolderPath(request.FolderPath);
-        var name = await AvailableNameAsync(request.Name, ownerTenantId, targetProjectId, folderPath, cancellationToken);
+        var name = await AvailableNameAsync(request.Name, ownerTenantId, request.WorkspaceProjectId, folderPath, cancellationToken);
         var model = new FlowProject(ownerTenantId, name, request.BpmnXml)
         {
-            WorkspaceProjectId = targetProjectId,
+            WorkspaceProjectId = request.WorkspaceProjectId,
             FolderPath = folderPath,
             LastEditedBy = await ActorNameAsync(cancellationToken)
         };
         model.UpdateModel(request.BpmnXml, request.LogicXml);
         dbContext.Projects.Add(model);
         dbContext.AuthorizeModelWrite(model.Id);
+        foreach (var attachment in attachments)
+            dbContext.ProjectAttachments.Add(new ProjectAttachment(ownerTenantId, model.Id, attachment.FileName, attachment.ContentType, attachment.Content));
         if (model.WorkspaceProjectId.HasValue) await AddSnapshotAsync(model, "Created", null, cancellationToken);
         await dbContext.SaveChangesAsync(cancellationToken);
         return model.Id;
@@ -143,6 +162,54 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         await SaveModelAsync(cancellationToken);
     }
 
+    public Task<long> MoveProjectAsync(Guid id, Guid targetProjectId, string targetFolder, long expectedRevision, CancellationToken cancellationToken = default) =>
+        dbContext.InWorkspaceTransactionAsync(async () =>
+        {
+            EnsureTenant();
+            var model = await dbContext.Projects.SingleOrDefaultAsync(item => item.Id == id, cancellationToken)
+                ?? throw new InvalidOperationException("The requested model is unavailable.");
+            var (sourceWorkspace, sourceRole) = await ModelRoleAsync(model, cancellationToken);
+            WorkspaceAccess.RequireEdit(sourceRole);
+            var target = await (from project in dbContext.WorkspaceProjects
+                                join workspace in dbContext.Workspaces on project.WorkspaceId equals workspace.Id
+                                where project.Id == targetProjectId
+                                select new { workspace.Id, workspace.OrganizationId }).SingleOrDefaultAsync(cancellationToken)
+                ?? throw new InvalidOperationException("The destination project is unavailable.");
+            var changesWorkspace = sourceWorkspace != target.Id;
+            if (changesWorkspace)
+            {
+                WorkspaceAccess.RequireManage(sourceRole);
+                WorkspaceAccess.RequireEdit(await access.RoleAsync(target.Id, cancellationToken));
+            }
+            CheckRevision(model, expectedRevision);
+            var folder = WorkspaceAccess.FolderPath(targetFolder);
+            if (model.WorkspaceProjectId == targetProjectId && model.FolderPath == folder) return model.Revision;
+            if (await NameExistsAsync(target.OrganizationId, targetProjectId, folder, model.Name, id, cancellationToken))
+                throw new InvalidOperationException("A model with this name already exists in the destination folder.");
+
+            if (changesWorkspace)
+            {
+                // Work packages and their assignees belong to their original workspace.
+                await dbContext.WorkPackages.Where(item => item.ModelId == id && item.WorkspaceId == sourceWorkspace)
+                    .ExecuteUpdateAsync(set => set.SetProperty(item => item.ModelId, (Guid?)null), cancellationToken);
+                await dbContext.ModelEditingPresences.Where(item => item.ModelId == id).ExecuteDeleteAsync(cancellationToken);
+            }
+            dbContext.AuthorizeModelWrite(id);
+            model.MoveTo(targetProjectId, folder);
+            var revision = await SaveRevisionAsync(model, "Moved", cancellationToken);
+            if (model.TenantId != target.OrganizationId)
+            {
+                // Transfer the aggregate without reading attachment blobs or historical diagrams.
+                await dbContext.Projects.Where(item => item.Id == id)
+                    .ExecuteUpdateAsync(set => set.SetProperty(item => item.TenantId, target.OrganizationId), cancellationToken);
+                await dbContext.ProjectVersions.Where(item => item.FlowProjectId == id)
+                    .ExecuteUpdateAsync(set => set.SetProperty(item => item.TenantId, target.OrganizationId), cancellationToken);
+                await dbContext.ProjectAttachments.Where(item => item.ProjectId == id)
+                    .ExecuteUpdateAsync(set => set.SetProperty(item => item.TenantId, target.OrganizationId), cancellationToken);
+            }
+            return revision;
+        }, cancellationToken);
+
     public async Task<IReadOnlyList<ModelVersionSummary>> GetVersionsAsync(Guid id, CancellationToken cancellationToken = default)
     {
         using var operation = await dbContext.EnterOperationAsync(cancellationToken);
@@ -152,27 +219,27 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
                 version.CreatedBy, version.CreatedUtc, version.PlannedReleaseUtc, version.ReleasedUtc, version.ReleasedBy)).ToListAsync(cancellationToken);
     }
 
-    public async Task<Guid> CreateVersionAsync(Guid id, string label, DateTimeOffset? plannedReleaseUtc = null, CancellationToken cancellationToken = default)
-    {
-        using var operation = await dbContext.EnterOperationAsync(cancellationToken);
-        var model = await EditableModelAsync(id, cancellationToken);
-        if (plannedReleaseUtc.HasValue) WorkspaceAccess.RequireManage((await ModelRoleAsync(model, cancellationToken)).Role);
-        var version = await AddSnapshotAsync(model, WorkspaceAccess.Name(label), plannedReleaseUtc, cancellationToken);
-        await SaveModelAsync(cancellationToken);
-        return version.Id;
-    }
+    public Task<Guid> CreateVersionAsync(Guid id, string label, DateTimeOffset? plannedReleaseUtc = null, CancellationToken cancellationToken = default) =>
+        dbContext.InWorkspaceTransactionAsync(async () =>
+        {
+            var model = await EditableModelAsync(id, cancellationToken, manage: plannedReleaseUtc.HasValue);
+            var version = await AddSnapshotAsync(model, WorkspaceAccess.Name(label), plannedReleaseUtc, cancellationToken);
+            await SaveModelAsync(cancellationToken);
+            return version.Id;
+        }, cancellationToken);
 
-    public async Task ReleaseVersionAsync(Guid id, Guid versionId, CancellationToken cancellationToken = default)
-    {
-        using var operation = await dbContext.EnterOperationAsync(cancellationToken);
-        await EditableModelAsync(id, cancellationToken, manage: true);
-        var version = await dbContext.ProjectVersions.SingleOrDefaultAsync(version => version.FlowProjectId == id && version.Id == versionId, cancellationToken)
-            ?? throw new InvalidOperationException("This version is unavailable.");
-        if (version.ReleasedUtc.HasValue) return;
-        version.ReleasedUtc = DateTimeOffset.UtcNow;
-        version.ReleasedBy = await ActorNameAsync(cancellationToken);
-        await SaveModelAsync(cancellationToken);
-    }
+    public Task ReleaseVersionAsync(Guid id, Guid versionId, CancellationToken cancellationToken = default) =>
+        dbContext.InWorkspaceTransactionAsync(async () =>
+        {
+            await EditableModelAsync(id, cancellationToken, manage: true);
+            var version = await dbContext.ProjectVersions.SingleOrDefaultAsync(version => version.FlowProjectId == id && version.Id == versionId, cancellationToken)
+                ?? throw new InvalidOperationException("This version is unavailable.");
+            if (version.ReleasedUtc.HasValue) return version.Id;
+            version.ReleasedUtc = DateTimeOffset.UtcNow;
+            version.ReleasedBy = await ActorNameAsync(cancellationToken);
+            await SaveModelAsync(cancellationToken);
+            return version.Id;
+        }, cancellationToken);
 
     public async Task<long> RestoreVersionAsync(Guid id, Guid versionId, long expectedRevision, CancellationToken cancellationToken = default)
     {
@@ -191,29 +258,31 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         return model.Revision;
     }
 
-    public async Task<IReadOnlyList<ModelPresence>> HeartbeatAsync(Guid id, CancellationToken cancellationToken = default)
-    {
-        using var operation = await dbContext.EnterOperationAsync(cancellationToken);
-        var model = await GetProjectCoreAsync(id, cancellationToken) ?? throw new InvalidOperationException("The model is unavailable.");
-        var user = await access.UserAsync(cancellationToken);
-        if (model.CanEdit)
+    public Task<IReadOnlyList<ModelPresence>> HeartbeatAsync(Guid id, CancellationToken cancellationToken = default) =>
+        dbContext.InWorkspaceTransactionAsync<IReadOnlyList<ModelPresence>>(async () =>
         {
-            var presence = await dbContext.ModelEditingPresences.SingleOrDefaultAsync(item => item.ModelId == id && item.UserId == user.Id, cancellationToken);
-            if (presence is null)
+            var model = await GetProjectCoreAsync(id, cancellationToken) ?? throw new InvalidOperationException("The model is unavailable.");
+            var user = await access.UserAsync(cancellationToken);
+            if (model.CanEdit)
             {
-                presence = new ModelEditingPresence { ModelId = id, UserId = user.Id };
-                dbContext.ModelEditingPresences.Add(presence);
+                var presence = await dbContext.ModelEditingPresences.SingleOrDefaultAsync(item => item.ModelId == id && item.UserId == user.Id, cancellationToken);
+                if (presence is null)
+                {
+                    presence = new ModelEditingPresence { ModelId = id, UserId = user.Id };
+                    dbContext.ModelEditingPresences.Add(presence);
+                }
+                presence.LastSeenUtc = DateTimeOffset.UtcNow;
+                await dbContext.SaveChangesAsync(cancellationToken);
             }
-            presence.LastSeenUtc = DateTimeOffset.UtcNow;
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-        var active = await (from presence in dbContext.ModelEditingPresences.AsNoTracking()
-                            join editor in dbContext.Users on presence.UserId equals editor.Id
-                            where presence.ModelId == id && presence.UserId != user.Id
-                            select new ModelPresence(editor.Id, editor.Email ?? editor.UserName ?? "", presence.LastSeenUtc)).ToListAsync(cancellationToken);
-        var threshold = DateTimeOffset.UtcNow.AddSeconds(-75);
-        return active.Where(item => item.LastSeenUtc >= threshold).ToList();
-    }
+            var active = await (from presence in dbContext.ModelEditingPresences.AsNoTracking()
+                                join editor in dbContext.Users on presence.UserId equals editor.Id
+                                where presence.ModelId == id && presence.UserId != user.Id
+                                    && (model.WorkspaceId == null || dbContext.WorkspaceMembers.Any(member =>
+                                        member.WorkspaceId == model.WorkspaceId && member.UserId == presence.UserId))
+                                select new ModelPresence(editor.Id, editor.Email ?? editor.UserName ?? "", presence.LastSeenUtc)).ToListAsync(cancellationToken);
+            var threshold = DateTimeOffset.UtcNow.AddSeconds(-75);
+            return active.Where(item => item.LastSeenUtc >= threshold).ToList();
+        }, cancellationToken);
 
     public async Task LeaveModelAsync(Guid id, CancellationToken cancellationToken = default)
     {
@@ -225,12 +294,14 @@ public sealed class FlowProjectService(ApplicationDbContext dbContext, ITenantCo
         await dbContext.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task<FlowProject> EditableModelAsync(Guid id, CancellationToken cancellationToken, bool manage = false)
+    private async Task<FlowProject> EditableModelAsync(Guid id, CancellationToken cancellationToken, bool manage = false, bool includeAttachments = false)
     {
         EnsureTenant();
         var tracked = dbContext.ChangeTracker.Entries<FlowProject>().SingleOrDefault(entry => entry.Entity.Id == id);
         if (tracked is not null) tracked.State = EntityState.Detached;
-        var model = await dbContext.Projects.SingleOrDefaultAsync(model => model.Id == id, cancellationToken)
+        IQueryable<FlowProject> query = dbContext.Projects;
+        if (includeAttachments) query = query.Include(model => model.Attachments).AsSingleQuery();
+        var model = await query.SingleOrDefaultAsync(model => model.Id == id, cancellationToken)
             ?? throw new InvalidOperationException("The requested project does not exist or access has been removed.");
         var (_, role) = await ModelRoleAsync(model, cancellationToken);
         if (manage) WorkspaceAccess.RequireManage(role); else WorkspaceAccess.RequireEdit(role);

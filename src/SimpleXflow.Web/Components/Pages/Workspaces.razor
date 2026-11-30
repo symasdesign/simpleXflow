@@ -121,20 +121,26 @@
                         }
                         @foreach (var model in visibleModels)
                         {
+                            var menuId = $"model-actions-{model.Id}";
                             <div class="file-table-row model-file-row" role="row" @key="model.Id">
                                 <span role="cell"><span class="file-icon" aria-hidden="true">◇</span><a class="model-open" href="@($"projects/{model.Id}")" target="_top" data-enhance-nav="false">@model.Name</a></span>
                                 <span role="cell">@model.UpdatedUtc.ToLocalTime().ToString("g")</span>
                                 <span role="cell">simpleXflow</span>
                                 <div role="cell" class="model-row-actions">
-                                    @if (CanEdit)
-                                    {
-                                        <button type="button" aria-label="@($"Rename {model.Name}")" disabled="@busy" @onclick="() => OpenModelAction(model, false)">Rename</button>
-                                    }
-                                    <button type="button" aria-label="@($"Export {model.Name}")" data-model-name="@model.Name" data-export-url="@($"projects/{model.Id}/export")" onclick="simpleXflowFiles.saveModel(this)">Export</button>
-                                    @if (workspace.Role is "Owner" or "Admin")
-                                    {
-                                        <button type="button" class="danger-text" aria-label="@($"Delete {model.Name}")" disabled="@busy" @onclick="() => OpenModelAction(model, true)">Delete</button>
-                                    }
+                                    <button type="button" class="model-actions-trigger" popovertarget="@menuId" disabled="@busy" aria-label="@($"Actions for {model.Name}")" title="Model actions"><span aria-hidden="true">•••</span></button>
+                                    <div id="@menuId" popover="auto" role="group" aria-label="@($"Actions for {model.Name}")" class="model-overflow" ontoggle="simpleXflowFiles.positionModelMenu(this)">
+                                        @if (CanEdit)
+                                        {
+                                            <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Rename {model.Name}")" @onclick="() => OpenModelAction(model, ModelAction.Rename)">Rename</button>
+                                            <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Duplicate {model.Name}")" @onclick="() => DuplicateModelAsync(model)">Duplicate</button>
+                                            <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Move {model.Name}")" @onclick="() => OpenModelAction(model, ModelAction.Move)">Move to workspace…</button>
+                                        }
+                                        <button type="button" popovertarget="@menuId" popovertargetaction="hide" aria-label="@($"Export {model.Name}")" data-model-name="@model.Name" data-export-url="@($"projects/{model.Id}/export")" onclick="simpleXflowFiles.saveModel(this)">Export</button>
+                                        @if (CanManage)
+                                        {
+                                            <button type="button" popovertarget="@menuId" popovertargetaction="hide" class="danger-text" aria-label="@($"Delete {model.Name}")" @onclick="() => OpenModelAction(model, ModelAction.Delete)">Delete…</button>
+                                        }
+                                    </div>
                                 </div>
                             </div>
                         }
@@ -150,20 +156,53 @@
 @if (actionModel is not null)
 {
     <dialog class="confirmation-dialog model-action-dialog" @ref="modelDialog" aria-labelledby="model-action-heading">
-        <h2 id="model-action-heading">@(deleting ? "Delete model" : "Rename model")</h2>
+        <h2 id="model-action-heading">@action model</h2>
         <form @onsubmit="ApplyModelActionAsync" @onsubmit:preventDefault>
-            @if (deleting)
+            @if (action == ModelAction.Delete)
             {
                 <p>Permanently delete <strong>@actionModel.Name</strong> and its version history?</p>
             }
+            else if (action == ModelAction.Move)
+            {
+                <p>Move <strong>@actionModel.Name</strong> to</p>
+                <div class="field-label"><label for="move-workspace">Workspace</label>
+                    <select id="move-workspace" class="form-select" @bind="moveWorkspaceId" @bind:after="LoadMoveProjectsAsync" disabled="@busy">
+                        <option value="">Choose workspace…</option>
+                        @foreach (var w in MoveTargets) { <option value="@w.Id">@w.Name@if (w.IsShared) { <text> · @w.OrganizationName</text> }</option> }
+                    </select>
+                </div>
+                <div class="field-label"><label for="move-project">Project</label>
+                    <select id="move-project" class="form-select" @bind="moveProjectId" @bind:after='() => moveFolder = ""' disabled="@(busy || moveProjects.Count == 0)">
+                        <option value="">Choose project…</option>
+                        @foreach (var project in moveProjects) { <option value="@project.Id">@project.Name</option> }
+                    </select>
+                </div>
+                @if (moveWorkspaceLoaded && moveProjects.Count == 0) { <p>This workspace has no destination project yet.</p> }
+                @if (moveProjects.FirstOrDefault(p => p.Id == moveProjectId) is { } target && target.Folders.Count > 0)
+                {
+                    <div class="field-label"><label for="move-folder">Folder</label>
+                        <select id="move-folder" class="form-select" @bind="moveFolder" disabled="@busy"><option value="">Project root</option>
+                            @foreach (var folder in target.Folders) { <option value="@folder">@folder</option> }
+                        </select>
+                    </div>
+                }
+                @if (moveWorkspaceId.HasValue && moveWorkspaceId != WorkspaceId)
+                {
+                    <p>Members of the destination workspace will have access to this model and its history.</p>
+                    @if (workspace?.WorkPackages.Any(package => package.ModelId == actionModel.Id) == true)
+                    {
+                        <p>Linked work packages will stay in this workspace and lose their model link.</p>
+                    }
+                }
+            }
             else
             {
-                <label class="field-label">Model name<input class="form-control" @bind="actionName" @bind:event="oninput" required maxlength="240" autofocus /></label>
+                <label class="field-label">Model name<input class="form-control" @bind="actionName" @bind:event="oninput" required maxlength="240" disabled="@busy" autofocus /></label>
             }
             @if (!string.IsNullOrEmpty(actionError)) { <p class="text-danger" role="alert">@actionError</p> }
             <div class="confirmation-actions">
-                <button type="button" class="secondary-action" @onclick="CloseModelAction" disabled="@busy" autofocus="@deleting">Cancel</button>
-                <button type="submit" class="@(deleting ? "danger-action" : "primary-action")" disabled="@(busy || (!deleting && string.IsNullOrWhiteSpace(actionName)))">@(deleting ? "Delete" : "Rename")</button>
+                <button type="button" class="secondary-action" @onclick="CloseModelAction" disabled="@busy" autofocus="@(action == ModelAction.Delete)">Cancel</button>
+                <button type="submit" class="@(action == ModelAction.Delete ? "danger-action" : "primary-action")" disabled="@(busy || !CanApplyModelAction)">@action</button>
             </div>
         </form>
     </dialog>
@@ -198,9 +237,23 @@
     private ProjectSummary? actionModel;
     private string actionName = "";
     private string? actionError;
-    private bool deleting, openDialogAfterRender;
+    private enum ModelAction { Rename, Move, Delete }
+    private ModelAction action;
+    private bool openDialogAfterRender, moveWorkspaceLoaded;
+    private Guid? moveWorkspaceId, moveProjectId;
+    private IReadOnlyList<WorkspaceProjectSummary> moveProjects = [];
+    private string moveFolder = "";
     private ElementReference modelDialog;
     private bool CanEdit => workspace?.Role is "Owner" or "Admin" or "Editor";
+    private bool CanManage => workspace?.Role is "Owner" or "Admin";
+    private IEnumerable<WorkspaceSummary> MoveTargets => workspaces.Where(w =>
+        (w.Id == WorkspaceId || CanManage) && (w.Role is "Owner" or "Admin" or "Editor"));
+    private bool CanApplyModelAction => action switch
+    {
+        ModelAction.Move => moveProjectId.HasValue && (moveProjectId != actionModel?.WorkspaceProjectId || moveFolder != actionModel?.FolderPath),
+        ModelAction.Rename => !string.IsNullOrWhiteSpace(actionName),
+        _ => true
+    };
     private string ProjectHref => $"workspaces/{WorkspaceId}/projects/{ContainerId}";
     private string ParentFolder => (Folder ?? "").Contains('/') ? Folder![..Folder!.LastIndexOf('/')] : "";
     private IEnumerable<WorkspaceSummary> VisibleWorkspaces
@@ -245,26 +298,95 @@
         }
     }
 
-    private void OpenModelAction(ProjectSummary model, bool delete)
+    private void OpenModelAction(ProjectSummary model, ModelAction modelAction)
     {
+        if (busy) return;
         actionModel = model;
         actionName = model.Name;
         actionError = null;
-        deleting = delete;
+        action = modelAction;
+        moveWorkspaceId = null;
+        moveProjectId = null;
+        moveProjects = [];
+        moveFolder = "";
+        moveWorkspaceLoaded = false;
         openDialogAfterRender = true;
+    }
+
+    private async Task LoadMoveProjectsAsync()
+    {
+        var requestedWorkspace = moveWorkspaceId;
+        var selected = actionModel;
+        moveProjects = [];
+        moveProjectId = null;
+        moveFolder = "";
+        actionError = null;
+        moveWorkspaceLoaded = false;
+        if (requestedWorkspace is not { } id) return;
+        try
+        {
+            var destination = id == WorkspaceId ? workspace : await WorkspaceService.GetWorkspaceAsync(id);
+            if (moveWorkspaceId != id || actionModel != selected) return;
+            if (destination?.Role is not ("Owner" or "Admin" or "Editor"))
+            {
+                actionError = "This workspace is unavailable.";
+                return;
+            }
+            moveProjects = destination.Projects;
+            if (moveProjects.Count == 1) moveProjectId = moveProjects[0].Id;
+            moveWorkspaceLoaded = true;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Could not load projects for workspace {WorkspaceId}.", id);
+            if (moveWorkspaceId == id && actionModel == selected) actionError = "Could not load the projects in this workspace.";
+        }
+    }
+
+    private async Task DuplicateModelAsync(ProjectSummary model)
+    {
+        if (busy || !CanEdit) return;
+        busy = true;
+        try
+        {
+            var copyId = await ModelService.DuplicateProjectAsync(model.Id, model.Revision);
+            await ReloadAsync();
+            if (models.FirstOrDefault(m => m.Id == copyId) is { } copy) message = $"Created {copy.Name}.";
+        }
+        catch (InvalidOperationException ex) { await ReloadAsync(); message = ex.Message; }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not duplicate model {ModelId}.", model.Id);
+            message = "The model could not be duplicated. Please try again.";
+        }
+        finally { busy = false; }
     }
 
     private void CloseModelAction() { actionModel = null; openDialogAfterRender = false; }
     private async Task ApplyModelActionAsync()
     {
-        if (actionModel is not { } selected || busy) return;
+        if (actionModel is not { } selected || busy || !CanApplyModelAction) return;
         busy = true;
         try
         {
-            if (deleting) await ModelService.DeleteProjectAsync(selected.Id, selected.Revision);
-            else await ModelService.RenameProjectAsync(selected.Id, actionName, selected.Revision);
+            string? success = null;
+            switch (action)
+            {
+                case ModelAction.Move:
+                    var destination = moveProjects.Single(p => p.Id == moveProjectId);
+                    var path = string.IsNullOrEmpty(moveFolder) ? destination.Name : $"{destination.Name}/{moveFolder}";
+                    await ModelService.MoveProjectAsync(selected.Id, destination.Id, moveFolder, selected.Revision);
+                    success = $"Moved {selected.Name} to {path}.";
+                    break;
+                case ModelAction.Delete:
+                    await ModelService.DeleteProjectAsync(selected.Id, selected.Revision);
+                    break;
+                case ModelAction.Rename:
+                    await ModelService.RenameProjectAsync(selected.Id, actionName, selected.Revision);
+                    break;
+            }
             CloseModelAction();
-            message = null;
+            message = success;
             await ReloadAsync();
         }
         catch (InvalidOperationException ex)

@@ -229,6 +229,97 @@ public sealed class ModelCollaborationTests : IDisposable
     }
 
     [Fact]
+    public async Task MoveProject_BetweenProjectsAsEditor_PreservesWorkPackagesAndRejectsStaleRevisions()
+    {
+        var (workspace, source, id) = await ArrangeAsync();
+        await using var ownerContext = database.CreateContext(database.TenantA, owner);
+        var ownerWorkspaces = new WorkspaceService(ownerContext, new TestTenantContext(database.TenantA, owner));
+        var target = await ownerWorkspaces.CreateProjectAsync(workspace, "Other");
+        var package = await ownerWorkspaces.CreateWorkPackageAsync(workspace, new("Review", guest, null, ModelId: id));
+        await using var context = database.CreateContext(database.TenantB, guest);
+        var editor = Service(context, database.TenantB, guest);
+        var revision = await editor.MoveProjectAsync(id, target, " / Sales / Orders ", 0);
+        Assert.Equal(revision, await editor.MoveProjectAsync(id, target, "Sales/Orders", revision));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => editor.MoveProjectAsync(id, source, "", 0));
+        var saved = (await editor.GetProjectAsync(id))!;
+        Assert.Equal((target, "Sales/Orders", 1L), (saved.WorkspaceProjectId, saved.FolderPath, saved.Revision));
+        Assert.Equal(id, (await context.WorkPackages.AsNoTracking().SingleAsync(item => item.Id == package)).ModelId);
+        Assert.Equal(new[] { "Moved", "Created" }, (await editor.GetVersionsAsync(id)).Select(version => version.Label));
+    }
+
+    [Fact]
+    public async Task MoveProject_TransfersOwnershipAndHistoryAcrossOrganizations_AndKeepsTasksAtSource()
+    {
+        var (sourceWorkspace, _, id) = await ArrangeAsync("Admin");
+        await using var source = database.CreateContext(database.TenantA, owner);
+        var sourceService = Service(source, database.TenantA, owner);
+        var sourceWorkspaces = new WorkspaceService(source, new TestTenantContext(database.TenantA, owner));
+        var package = await sourceWorkspaces.CreateWorkPackageAsync(sourceWorkspace, new("Review", owner, null, ModelId: id));
+        var baseline = await sourceService.CreateVersionAsync(id, "Baseline");
+        var revision = await sourceService.UpdateProjectAsync(id, new("Shared", "<edited />", "<logic />", 0));
+        var attachment = new SimpleXflow.Domain.Projects.ProjectAttachment(database.TenantA, id, "data.txt", "text/plain", [1, 2]);
+        source.ProjectAttachments.Add(attachment);
+        await source.SaveChangesAsync();
+        await sourceService.HeartbeatAsync(id);
+
+        await using var destination = database.CreateContext(database.TenantB, guest);
+        var guestService = Service(destination, database.TenantB, guest);
+        var guestWorkspaces = new WorkspaceService(destination, new TestTenantContext(database.TenantB, guest));
+        var workspace = await guestWorkspaces.CreateWorkspaceAsync("Destination");
+        var target = await guestWorkspaces.CreateProjectAsync(workspace, "Target");
+        var collision = await guestService.CreateProjectAsync(new("Shared", "<other />", WorkspaceProjectId: target));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => guestService.MoveProjectAsync(id, target, "", revision));
+        Assert.Equal(id, (await destination.WorkPackages.AsNoTracking().SingleAsync(item => item.Id == package)).ModelId);
+        Assert.Single(await destination.ModelEditingPresences.AsNoTracking().ToListAsync());
+        await guestService.DeleteProjectAsync(collision, 0);
+
+        var moved = await guestService.MoveProjectAsync(id, target, "", revision);
+        var saved = (await guestService.GetProjectAsync(id))!;
+        Assert.Equal((id, target, "<edited />", "<logic />", revision + 1), (saved.Id, saved.WorkspaceProjectId, saved.BpmnXml, saved.LogicXml, moved));
+        Assert.Equal(database.TenantB, (await destination.Projects.AsNoTracking().SingleAsync()).TenantId);
+        var versions = await destination.ProjectVersions.AsNoTracking().Where(item => item.FlowProjectId == id).ToListAsync();
+        Assert.All(versions, version => Assert.Equal(database.TenantB, version.TenantId));
+        Assert.Contains(versions, version => version.Id == baseline && version.BpmnXml == "<original />");
+        var file = await destination.ProjectAttachments.AsNoTracking().SingleAsync(item => item.Id == attachment.Id);
+        Assert.Equal(database.TenantB, file.TenantId);
+        Assert.Equal(attachment.Content, file.Content);
+        var task = Assert.Single((await sourceWorkspaces.GetWorkspaceAsync(sourceWorkspace))!.WorkPackages);
+        Assert.Equal((package, "Review", owner), (task.Id, task.Title, task.AssigneeUserId));
+        Assert.Null(task.ModelId);
+        Assert.Empty((await guestWorkspaces.GetWorkspaceAsync(workspace))!.WorkPackages);
+        Assert.Empty(await destination.ModelEditingPresences.AsNoTracking().ToListAsync());
+        Assert.Null(await sourceService.GetProjectAsync(id));
+        Assert.Empty(await source.ProjectAttachments.AsNoTracking().ToListAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sourceService.RenameProjectAsync(id, "Forbidden", moved));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sourceService.CreateVersionAsync(id, "Old workspace"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sourceService.ReleaseVersionAsync(id, baseline));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sourceService.HeartbeatAsync(id));
+    }
+
+    [Theory]
+    [InlineData("Editor", "Editor")]
+    [InlineData("Admin", "Viewer")]
+    [InlineData("Admin", null)]
+    public async Task MoveProject_RequiresSourceManagementAndDestinationEditForWorkspaceChanges(string sourceRole, string? targetRole)
+    {
+        var (_, sourceProject, id) = await ArrangeAsync(sourceRole);
+        await using var ownerContext = database.CreateContext(database.TenantA, owner);
+        var workspaces = new WorkspaceService(ownerContext, new TestTenantContext(database.TenantA, owner));
+        var workspace = await workspaces.CreateWorkspaceAsync("Destination");
+        var target = await workspaces.CreateProjectAsync(workspace, "Target");
+        if (targetRole is not null)
+        {
+            ownerContext.WorkspaceMembers.Add(new() { WorkspaceId = workspace, UserId = guest, Role = targetRole });
+            await ownerContext.SaveChangesAsync();
+        }
+        await using var guestContext = database.CreateContext(database.TenantB, guest);
+        var service = Service(guestContext, database.TenantB, guest);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.MoveProjectAsync(id, target, "", 0));
+        Assert.Equal(sourceProject, (await service.GetProjectAsync(id))!.WorkspaceProjectId);
+        Assert.Single(await service.GetVersionsAsync(id));
+    }
+
+    [Fact]
     public async Task ApplyTemplate_ResolvesFolderCollisionAndPreservesModelsAndHistoryOnRetryOrRejection()
     {
         var (_, project, model) = await ArrangeAsync("Viewer");
@@ -382,6 +473,55 @@ public sealed class ModelCollaborationTests : IDisposable
         Assert.Equal("<original />", (await service.GetProjectAsync(model))!.BpmnXml);
         Assert.Equal(1, await service.UpdateProjectAsync(model, new("Saved", "<saved />", null, 0)));
         Assert.Equal(2, (await service.GetVersionsAsync(model)).Count);
+    }
+
+    [Fact]
+    public async Task Duplicate_CopiesModelAndAttachmentsInFolderWithIndependentHistory()
+    {
+        var (_, project, model) = await ArrangeAsync();
+        await using var ownerContext = database.CreateContext(database.TenantA, owner);
+        var ownerService = Service(ownerContext, database.TenantA, owner);
+        var revision = await ownerService.UpdateProjectAsync(model, new("Shared", "<architecture />", "<logic />", 0, "Nested/Folder"));
+        ownerContext.ProjectAttachments.Add(new(database.TenantA, model, "notes.txt", "text/plain", [1, 2, 3]));
+        ownerContext.ProjectAttachments.Add(new(database.TenantA, model, "empty.bin", "application/octet-stream", []));
+        await ownerContext.SaveChangesAsync();
+        await using var guestContext = database.CreateContext(database.TenantB, guest);
+        var editor = Service(guestContext, database.TenantB, guest);
+
+        var copyId = await editor.DuplicateProjectAsync(model, revision);
+        var copy = (await editor.GetProjectAsync(copyId))!;
+        Assert.NotEqual(model, copy.Id);
+        Assert.Equal(("Shared (copy)", project, "Nested/Folder"), (copy.Name, copy.WorkspaceProjectId, copy.FolderPath));
+        Assert.Equal(("<architecture />", "<logic />", 0L, "guest@example.test"), (copy.BpmnXml, copy.LogicXml, copy.Revision, copy.LastEditedBy));
+        Assert.Equal("Created", Assert.Single(await editor.GetVersionsAsync(copyId)).Label);
+        Assert.Equal(2, (await ownerService.GetVersionsAsync(model)).Count);
+        var originalFiles = await guestContext.ProjectAttachments.Where(a => a.ProjectId == model).OrderBy(a => a.FileName).ToListAsync();
+        var copiedFiles = await guestContext.ProjectAttachments.Where(a => a.ProjectId == copyId).OrderBy(a => a.FileName).ToListAsync();
+        Assert.Equal(2, copiedFiles.Count);
+        foreach (var (original, copied) in originalFiles.Zip(copiedFiles))
+        {
+            Assert.NotEqual(original.Id, copied.Id);
+            Assert.Equal((original.FileName, original.ContentType, original.TenantId), (copied.FileName, copied.ContentType, copied.TenantId));
+            Assert.Equal(original.Content, copied.Content);
+        }
+        var nextCopy = await editor.DuplicateProjectAsync(model, revision);
+        Assert.Equal("Shared (copy) (1)", (await editor.GetProjectAsync(nextCopy))!.Name);
+        await ownerService.DeleteProjectAsync(model, revision);
+        Assert.Equal(2, await guestContext.ProjectAttachments.CountAsync(a => a.ProjectId == copyId));
+    }
+
+    [Fact]
+    public async Task Duplicate_RejectsStaleVersionsAndViewOnlyMembers()
+    {
+        var (_, _, model) = await ArrangeAsync("Viewer");
+        await using var viewerContext = database.CreateContext(database.TenantB, guest);
+        var viewer = Service(viewerContext, database.TenantB, guest);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => viewer.DuplicateProjectAsync(model, 0));
+        await using var ownerContext = database.CreateContext(database.TenantA, owner);
+        var editor = Service(ownerContext, database.TenantA, owner);
+        await editor.RenameProjectAsync(model, "Latest", 0);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => editor.DuplicateProjectAsync(model, 0));
+        Assert.Single(await editor.GetProjectsAsync());
     }
 
     private async Task<(Guid Workspace, Guid Project, Guid Model)> ArrangeAsync(string role = "Editor")

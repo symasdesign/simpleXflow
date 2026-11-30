@@ -63,6 +63,13 @@ public sealed class FlowProject : ITenantEntity
         Touch();
     }
 
+    public void MoveTo(Guid projectId, string folderPath)
+    {
+        WorkspaceProjectId = projectId;
+        FolderPath = folderPath;
+        Touch();
+    }
+
     public void UpdateProject(string name, string bpmnXml, string? logicXml)
     {
         var normalizedName = NormalizeName(name);

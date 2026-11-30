@@ -1,6 +1,21 @@
 // Keep the picker in the original click gesture. The browser chooses the local path.
 window.simpleXflowFiles = {
     reload() { window.location.reload(); },
+    positionModelMenu(menu) {
+        if (!menu.matches(':popover-open')) return;
+        const place = () => {
+            const trigger = menu.previousElementSibling.getBoundingClientRect();
+            const below = trigger.bottom + 4;
+            const top = below + menu.offsetHeight <= window.innerHeight - 8 ? below : trigger.top - menu.offsetHeight - 4;
+            menu.style.top = Math.max(8, top) + 'px';
+            menu.style.left = Math.max(8, Math.min(trigger.right, window.innerWidth - 8) - menu.offsetWidth) + 'px';
+        };
+        place();
+        const events = new AbortController();
+        document.addEventListener('scroll', place, { capture: true, passive: true, signal: events.signal });
+        window.addEventListener('resize', place, { signal: events.signal });
+        menu.addEventListener('beforetoggle', () => events.abort(), { once: true });
+    },
     openModelDialog(dialog) {
         dialog.oncancel = event => {
             event.preventDefault();
@@ -12,6 +27,7 @@ window.simpleXflowFiles = {
     async saveModel(button) {
         const name = button.dataset.modelName || 'Model';
         const suggestedName = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') + '.sxf';
+        button.closest('[popover]')?.hidePopover();
         button.disabled = true;
         let handle;
         try {

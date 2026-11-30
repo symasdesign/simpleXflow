@@ -31,6 +31,8 @@ Model names are unique within their project and folder. The same name can be reu
 | Read models, history and work packages | Yes | Yes | Yes | Yes |
 | Create projects, folders and models | Yes | Yes | Yes | No |
 | Edit models and create checkpoints | Yes | Yes | Yes | No |
+| Rename, duplicate or move models within the workspace | Yes | Yes | Yes | No |
+| Move a model to another workspace where you can edit | Yes | Yes | No | No |
 | Delete models, restore history, plan and release versions | Yes | Yes | No | No |
 | Invite, change or remove Editors and Viewers | Yes | Yes | No | No |
 | Appoint or remove Admins | Yes | No | No | No |
@@ -56,6 +58,8 @@ The editor sends presence heartbeats approximately every 25 seconds. Other activ
 Work packages have a title, description, optional model, assigned workspace member, due date and status (`Open`, `In progress`, `Done`). Owner/Admin controls delegation and deadlines. An assignee can update status without changing the assignment or scope.
 
 ## Local files and folders
+
+The three-dot menu beside a model contains Rename, Duplicate, Move to workspace, Export and Delete, according to your role. A duplicate starts with its own history and a copy of the diagram, logic and attachments. Moving a model keeps its link, attachments and history. When the workspace changes, access follows the destination workspace and linked work packages stay in the source workspace with their model link cleared.
 
 Exporting a `.sxf` file preserves the model name, architecture XML and logic XML together. Browsers that support the save-file picker allow choosing the local path and filename. Other browsers use their download flow and configured download location. A web application cannot silently write an arbitrary local filesystem path.
 
